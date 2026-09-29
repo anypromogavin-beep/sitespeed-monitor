@@ -68,6 +68,33 @@ jobs:
               done
             done
             echo ""
+            # 诊断：没找到 pageSummary 时，列出结果目录里的文件，便于排查
+            if [ -z "$(find "$dir" -name browsertime.pageSummary.json 2>/dev/null)" ]; then
+              # 兜底：从预算结果 junit.xml 读 Speed Index（只有预算里配置了 SpeedIndex 才有）
+              echo "> ⚠️ 没找到 browsertime.pageSummary.json，改从 junit.xml 读取 Speed Index"
+              echo ""
+              echo "| 视图 | URL | Speed Index |"
+              echo "|---|---|---|"
+              for view in first-view repeat-view; do
+                j="$dir/$view/junit.xml"
+                [ -f "$j" ] || continue
+                grep -A1 'name="timings.Speed Index"' "$j" |
+                  sed -n 's/.*classname="\([^"]*\)".*/\1/p; s/.*Speed Index is \([^]]*\)\].*/\1/p' |
+                  paste - - | while IFS=$'\t' read -r url si; do echo "| $view | $url | $si |"; done
+              done
+              echo ""
+              echo "下面是结果目录内容（最多 80 项），便于排查"
+              echo ""
+              echo '```'
+              if [ -d "$dir" ]; then
+                find "$dir" -maxdepth 6 \( -name '*.json' -o -name '*.html' -o -type d \) | sort | head -80
+              else
+                echo "结果目录 $dir 不存在"
+                ls -la results 2>&1 | head -20
+              fi
+              echo '```'
+              echo ""
+            fi
             echo "完整报告见本次运行的 Artifact：sitespeed-$REPORT"
           } >> "$GITHUB_STEP_SUMMARY"
 
