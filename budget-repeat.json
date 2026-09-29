@@ -1,0 +1,10 @@
+{
+  "budget": {
+    "timings": {
+      "firstContentfulPaint": 1500,
+      "largestContentfulPaint": 2000,
+      "SpeedIndex": 2000,
+      "fullyLoaded": 6000
+    }
+  }
+}

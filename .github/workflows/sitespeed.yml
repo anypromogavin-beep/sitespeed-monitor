@@ -1,0 +1,98 @@
+# sitespeed.io 定时测速（GitHub Actions）
+# 前提: 本目录(sitespeed-monitor)就是 Git 仓库根目录，本文件位于 .github/workflows/ 下
+# 运行机: GitHub 托管的 ubuntu-latest(位于美国)，自带 Docker 和 PowerShell，直接复用 run.ps1
+# 结果: 每次运行的 First View / Repeat View 报告作为 Artifact 保存 30 天；
+#       Speed Index 汇总写在运行页面的 Summary 里；预算不达标或执行失败时本次运行标红
+
+name: sitespeed
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'        # 每 6 小时一次(UTC 时间)；私有仓库免费时长有限，别设太密
+  workflow_dispatch:              # 支持在 Actions 页面手动触发
+    inputs:
+      view:
+        description: 'All=First View 和 Repeat View 都测'
+        type: choice
+        options: [All, First, Repeat]
+        default: All
+      url_file:
+        description: '要测的 URL 列表文件'
+        type: string
+        default: urls.txt
+
+concurrency:
+  group: sitespeed
+  cancel-in-progress: false
+
+jobs:
+  sitespeed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      REPORT: gh-${{ github.run_number }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉取 sitespeed.io 镜像
+        run: docker pull sitespeedio/sitespeed.io:latest
+
+      - name: 测速
+        id: run
+        shell: pwsh
+        run: |
+          ./run.ps1 -View '${{ inputs.view || 'All' }}' -UrlFile '${{ inputs.url_file || 'urls.txt' }}' -ReportName $env:REPORT -KeepDays 1 -ExtraArgs '--budget.output','junit'
+          "code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT
+          exit 0
+
+      - name: Speed Index 汇总
+        if: always()
+        run: |
+          dir="results/$REPORT"
+          {
+            echo "## Speed Index（中位数，ms）"
+            echo ""
+            echo "| 视图 | URL | Speed Index | First Visual Change | Last Visual Change |"
+            echo "|---|---|---|---|---|"
+            for view in first-view repeat-view; do
+              [ -d "$dir/$view" ] || continue
+              find "$dir/$view" -name browsertime.pageSummary.json | sort | while read -r f; do
+                jq -r --arg v "$view" '[
+                    $v,
+                    (.info.url // "n/a"),
+                    (.statistics.visualMetrics.SpeedIndex.median // "n/a"),
+                    (.statistics.visualMetrics.FirstVisualChange.median // "n/a"),
+                    (.statistics.visualMetrics.LastVisualChange.median // "n/a")
+                  ] | "| " + (map(tostring) | join(" | ")) + " |"' "$f"
+              done
+            done
+            echo ""
+            echo "完整报告见本次运行的 Artifact：sitespeed-$REPORT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sitespeed-${{ env.REPORT }}
+          path: |
+            results/${{ env.REPORT }}/
+            logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: 判定结果
+        if: always()
+        run: |
+          code="${{ steps.run.outputs.code }}"
+          if [ "$code" = "0" ]; then
+            echo "预算全部通过"
+            exit 0
+          fi
+          if ls results/$REPORT/*/index.html >/dev/null 2>&1; then
+            echo "::warning::性能预算不达标（退出码 $code），详见 Summary 和报告"
+          else
+            echo "::error::测速执行失败（退出码 ${code:-无}），请查看“测速”步骤日志"
+          fi
+          exit 1
