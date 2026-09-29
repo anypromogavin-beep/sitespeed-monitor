@@ -45,6 +45,12 @@
 - 私有仓库每月免费时长约 2000 分钟；每次运行大约 5–15 分钟（含拉镜像），按页面数量估算后再调整 cron 频率
 - 运行机是共享虚拟机，Speed Index 会有一定波动，看趋势时以多次结果为准
 
+## 把 GitHub Actions 的结果拿到本机
+1. 在 GitHub → Settings → Developer settings → Fine-grained tokens 生成一个 Token：只选本仓库，权限 Actions 设为 Read-only
+2. 设为当前用户的环境变量 `GH_TOKEN`（设置后新开的终端才生效）
+3. 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\fetch-results.ps1`：下载最近 10 次报告到 `downloads\`（已下载的跳过），并汇总 Speed Index 到 `history.csv`
+4. 不联网只重新汇总：加 `-SkipDownload`；下载更多次：加 `-Count 30`
+
 ## 接 Jenkins
 1. 把本目录放进 Git 仓库（`results/`、`logs/` 加进 `.gitignore`）
 2. Jenkins 新建 Pipeline 任务，选 "Pipeline script from SCM" 并指向该仓库，脚本路径填 `Jenkinsfile`

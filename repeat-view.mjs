@@ -17,6 +17,8 @@ export default async function (context, commands) {
     await commands.cache.clear();
     // 预热：First View 加载，不测量
     await commands.navigate(url);
+    // 先切到空白页，否则录屏起点还残留上一次的页面画面，Speed Index 等视觉指标会算错(同 WebPageTest 做法)
+    await commands.navigate('about:blank');
     // 测量：Repeat View 加载
     await commands.measure.start(url);
   }
