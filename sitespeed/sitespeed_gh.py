@@ -62,7 +62,7 @@ VIEWS = ("first-view", "repeat-view")
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 RETRYABLE_HTTP = (429, 500, 502, 503, 504)
 RETRY_WAITS = (5, 15, 45)          # 网络抖动/GitHub 5xx 时的重试间隔（秒），共重试 3 次
-KEEP_REPORT_DAYS = 60              # downloads/ 里完整报告的保留天数；趋势数据存在 history.csv，不受影响
+KEEP_REPORT_DAYS = 60              # downloads/ 里报告的保留天数；趋势数据存在 history.csv，不受影响
 CSV_FIELDS = ["Run", "Time", "View", "Url", "SpeedIndex", "FirstVisualChange", "LastVisualChange"]
 NUM_FIELDS = ("SpeedIndex", "FirstVisualChange", "LastVisualChange")
 
@@ -270,6 +270,49 @@ def read_history():
     return [r for r in rows if r["Run"]]
 
 
+def page_metrics(page_summary_file):
+    """从一个 browsertime.pageSummary.json 里取出汇总需要的几个值（中位数，毫秒）"""
+    data = json.loads(Path(page_summary_file).read_text(encoding="utf-8"))
+    vm = data.get("statistics", {}).get("visualMetrics", {})
+    return {
+        "url": data.get("info", {}).get("url", ""),
+        "SpeedIndex": vm.get("SpeedIndex", {}).get("median", ""),
+        "FirstVisualChange": vm.get("FirstVisualChange", {}).get("median", ""),
+        "LastVisualChange": vm.get("LastVisualChange", {}).get("median", ""),
+    }
+
+
+def report_metrics(report_dir):
+    """一次运行的全部数值：{视图: [page_metrics...]}。
+    新报告只含 summary.json（GitHub 上测完就提取好，完整报告不上传）；旧报告是完整报告，从 pageSummary 解析。"""
+    summary = next(long_path(report_dir).glob("results/*/summary.json"), None)
+    if summary:
+        return json.loads(summary.read_text(encoding="utf-8")).get("views", {})
+    views = {}
+    for view in VIEWS:
+        for f in sorted(long_path(report_dir).rglob("browsertime.pageSummary.json")):
+            if view in f.parts:
+                views.setdefault(view, []).append(page_metrics(f))
+    return views
+
+
+def write_summary(name):
+    """measure 结束后把本次数值提取成 results/<name>/summary.json（几 KB）。
+    GitHub 上只上传它（加配置和日志），不上传上百 MB 的完整报告。"""
+    out_root = RESULTS / name
+    views = {}
+    for view in VIEWS:
+        view_dir = out_root / MEASURE_VIEWS["First" if view == "first-view" else "Repeat"]["dir"]
+        if view_dir.exists():
+            items = [page_metrics(f) for f in sorted(long_path(view_dir).rglob("browsertime.pageSummary.json"))]
+            if items:
+                views[view] = items
+    out_root.mkdir(parents=True, exist_ok=True)
+    path = out_root / "summary.json"
+    path.write_text(json.dumps({"version": 1, "views": views}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path, sum(len(v) for v in views.values())
+
+
 def summarize():
     """合并 history.csv 已有记录和 downloads/ 里的报告：本地还有报告的运行以报告为准重新解析，
     报告已删除（超过保留期或手动删）的运行保留 history.csv 里的旧行，所以删报告不会丢趋势。"""
@@ -280,20 +323,16 @@ def summarize():
         meta_file = d / "artifact.json"
         meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
         run = d.name[len("sitespeed-"):]
-        for view in VIEWS:
-            for f in sorted(long_path(d).rglob("browsertime.pageSummary.json")):
-                if view not in f.parts:
-                    continue
-                data = json.loads(f.read_text(encoding="utf-8"))
-                vm = data.get("statistics", {}).get("visualMetrics", {})
+        for view, items in report_metrics(d).items():
+            for m in items:
                 parsed.append({
                     "Run": run,
                     "Time": local_time(meta.get("created_at")) or old_time.get(run, ""),
                     "View": view,
-                    "Url": data.get("info", {}).get("url", ""),
-                    "SpeedIndex": vm.get("SpeedIndex", {}).get("median", ""),
-                    "FirstVisualChange": vm.get("FirstVisualChange", {}).get("median", ""),
-                    "LastVisualChange": vm.get("LastVisualChange", {}).get("median", ""),
+                    "Url": m.get("url", ""),
+                    "SpeedIndex": m.get("SpeedIndex", ""),
+                    "FirstVisualChange": m.get("FirstVisualChange", ""),
+                    "LastVisualChange": m.get("LastVisualChange", ""),
                 })
 
     # 按 (运行, 视图) 合并：报告里解析到的以报告为准；没解析到的（报告已删、只删了一部分、某视图缺失）保留旧行
@@ -472,6 +511,9 @@ def cmd_measure(args):
                 out(f"{view} View 结束，退出码 {rc}（预算不达标或执行失败）。报告: {out_dir}/index.html")
                 code = code or rc
 
+        summary, n = write_summary(name)
+        out(f"已提取 {n} 组数值到 {summary.relative_to(ROOT).as_posix()}")
+
     # 清理过期报告和日志
     cutoff = time.time() - args.keep_days * 86400
     for d in RESULTS.iterdir():
@@ -624,7 +666,7 @@ def main():
 
     def add_keep_arg(p):
         p.add_argument("--keep-report-days", type=int, default=KEEP_REPORT_DAYS,
-                       help=f"downloads/ 完整报告保留天数，默认 {KEEP_REPORT_DAYS}（0=不清理；趋势数据在 history.csv，不受影响）")
+                       help=f"downloads/ 报告保留天数，默认 {KEEP_REPORT_DAYS}（0=不清理；趋势数据在 history.csv，不受影响）")
 
     p = sub.add_parser("measure", help="用 Docker 执行一轮测速（GitHub Actions 调用它，本机装了 Docker 也能跑）")
     p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")

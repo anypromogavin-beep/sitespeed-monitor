@@ -19,7 +19,9 @@
 
 ## GitHub Actions
 - 只手动触发：本机 `python sitespeed_gh.py run`，或在仓库 Actions 页面选 sitespeed → Run workflow，可选 View 和 URL 文件
-- 每次运行的 Summary 里有 First View / Repeat View 的 Speed Index 汇总表；完整报告在 Artifact `sitespeed-gh-<运行号>` 里，保留 30 天
+- 每次运行的 Summary 里有 First View / Repeat View 的 Speed Index 汇总表
+- 测完在运行机上把数值提取成 `summary.json`，Artifact `sitespeed-gh-<运行号>` 只含它、本次配置和日志（几 KB，保留 30 天）。**完整报告（HTML、瀑布图、视频、截图，每次上百 MB）不上传**，运行结束即随运行机销毁
+- 需要看瀑布图或视频排查时：在装了 Docker 的机器上执行 `python sitespeed_gh.py measure`（报告在 `results\<时间戳>\`），或临时把工作流“上传数值”一步的 path 改成 `sitespeed/results/${{ env.REPORT }}/` 跑一次
 - 只有测速执行失败（没生成报告）时本次运行才标红，GitHub 会按通知设置发邮件；预算不达标只在运行页面显示黄色 Warning，运行仍为成功
 
 注意：
@@ -49,11 +51,11 @@
 | `python sitespeed_gh.py runs` | 查看最近的运行记录 |
 | `python sitespeed_gh.py measure` | 用 Docker 直接执行一轮测速（GitHub Actions 调用的就是它）；本机装了 Docker 也能跑，报告在 `results\<时间戳>\`，可加 `--view`、`--url-file`、`--keep-days` |
 
-报告下载到 `downloads\sitespeed-gh-<运行号>\`，打开其中的 `first-view/index.html`、`repeat-view/index.html` 看瀑布图和视频；`history.csv` 用 Excel 直接打开（看完请关闭，运行时它被占用会写入失败）。`run` 只在 GitHub 上测速执行失败时退出码为 1，预算不达标不影响。
+数值下载到 `downloads\sitespeed-gh-<运行号>\results\gh-<运行号>\summary.json`（早期运行下载的是完整报告，仍兼容）；`history.csv` 用 Excel 直接打开（看完请关闭，运行时它被占用会写入失败）。`run` 只在 GitHub 上测速执行失败时退出码为 1，预算不达标不影响。
 
 **数据保留**
 - `history.csv` 是**累积记录**：每次汇总都会保留已有的行、合并新下载的报告。趋势数据只靠它，**不要删**；换机器时拷过去即可
-- `downloads\` 里的完整报告只保留近 60 天（`run` / `fetch` 结束时自动清理，可用 `--keep-report-days` 调整，0 表示不清理）；删掉旧报告不影响趋势
+- `downloads\` 里的报告只保留近 60 天（`run` / `fetch` 结束时自动清理，可用 `--keep-report-days` 调整，0 表示不清理）；删掉旧报告不影响趋势
 - 查询运行状态、下载报告时遇到网络抖动、GitHub 5xx/429 会自动重试 3 次（5/15/45 秒）；触发运行（dispatch）本身不重试，以免重复触发，失败请直接重跑。下载的报告按大小校验（GitHub 提供摘要时同时校验 sha256），不完整会重新下载。`run` 结束时还会补下载 GitHub 上还没过期、在本地保留期内、但本地漏掉的报告（最多 5 个）
 
 ## 调整

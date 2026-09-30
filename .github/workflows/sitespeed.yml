@@ -2,7 +2,8 @@
 # 触发: 只手动触发，不定时。本机用 python perf_report.py（两边一起跑并发邮件）或 python sitespeed/sitespeed_gh.py run
 # 目录: 仓库根目录下 sitespeed/ 是本测速工具，所有 run 步骤都在 sitespeed/ 下执行
 # 运行机: GitHub 托管的 ubuntu-24.04(位于美国)，自带 Docker 和 Python，测速由 sitespeed_gh.py measure 执行
-# 结果: 每次运行的 First View / Repeat View 报告作为 Artifact 保存 30 天；
+# 结果: 测速结束后在运行机上提取 summary.json（各页面、各视图的 Speed Index 等，几 KB），
+#       Artifact 只上传 summary.json + 本次配置 + 日志，完整报告（HTML/视频/截图，上百 MB）不上传，随运行机销毁；
 #       Speed Index 汇总写在运行页面的 Summary 里；只有执行失败才标红，预算不达标只显示黄色 Warning
 
 name: sitespeed
@@ -51,69 +52,41 @@ jobs:
           URLS: ${{ inputs.urls }}   # 经环境变量传入，避免 URL 里的特殊字符被当成 shell 语法
         run: |
           code=0
-          python3 -u sitespeed_gh.py measure --view '${{ inputs.view || 'All' }}' --url-file '${{ inputs.url_file || 'urls.txt' }}' --urls "$URLS" --report-name "$REPORT" --keep-days 1 --junit || code=$?
+          python3 -u sitespeed_gh.py measure --view '${{ inputs.view || 'All' }}' --url-file '${{ inputs.url_file || 'urls.txt' }}' --urls "$URLS" --report-name "$REPORT" --keep-days 1 || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
       - name: Speed Index 汇总
         if: always()
         run: |
-          dir="results/$REPORT"
+          summary="results/$REPORT/summary.json"
           {
             echo "## Speed Index（中位数，ms）"
             echo ""
-            echo "| 视图 | URL | Speed Index | First Visual Change | Last Visual Change |"
-            echo "|---|---|---|---|---|"
-            for view in first-view repeat-view; do
-              [ -d "$dir/$view" ] || continue
-              find "$dir/$view" -name browsertime.pageSummary.json | sort | while read -r f; do
-                jq -r --arg v "$view" '[
-                    $v,
-                    (.info.url // "n/a"),
-                    (.statistics.visualMetrics.SpeedIndex.median // "n/a"),
-                    (.statistics.visualMetrics.FirstVisualChange.median // "n/a"),
-                    (.statistics.visualMetrics.LastVisualChange.median // "n/a")
-                  ] | "| " + (map(tostring) | join(" | ")) + " |"' "$f"
-              done
-            done
-            echo ""
-            # 诊断：没找到 pageSummary 时，列出结果目录里的文件，便于排查
-            if [ -z "$(find "$dir" -name browsertime.pageSummary.json 2>/dev/null)" ]; then
-              # 兜底：从预算结果 junit.xml 读 Speed Index（只有预算里配置了 SpeedIndex 才有）
-              echo "> ⚠️ 没找到 browsertime.pageSummary.json，改从 junit.xml 读取 Speed Index"
-              echo ""
-              echo "| 视图 | URL | Speed Index |"
-              echo "|---|---|---|"
-              for view in first-view repeat-view; do
-                j="$dir/$view/junit.xml"
-                [ -f "$j" ] || continue
-                grep -A1 'name="timings.Speed Index"' "$j" |
-                  sed -n 's/.*classname="\([^"]*\)".*/\1/p; s/.*Speed Index is \([^]]*\)\].*/\1/p' |
-                  paste - - | while IFS=$'\t' read -r url si; do echo "| $view | $url | $si |"; done
-              done
-              echo ""
-              echo "下面是结果目录内容（最多 80 项），便于排查"
+            if [ -s "$summary" ] && [ "$(jq '[.views[]] | add | length // 0' "$summary")" != "0" ]; then
+              echo "| 视图 | URL | Speed Index | First Visual Change | Last Visual Change |"
+              echo "|---|---|---|---|---|"
+              jq -r '.views | to_entries[] | .key as $v | .value[]
+                | "| \($v) | \(.url) | \(.SpeedIndex) | \(.FirstVisualChange) | \(.LastVisualChange) |"' "$summary"
+            else
+              # 诊断：没提取到数值时，列出结果目录，便于排查
+              echo "> ⚠️ 没有提取到数值（$summary 不存在或为空），详见“测速”步骤日志"
               echo ""
               echo '```'
-              if [ -d "$dir" ]; then
-                find "$dir" -maxdepth 6 \( -name '*.json' -o -name '*.html' -o -type d \) | sort | head -80
-              else
-                echo "结果目录 $dir 不存在"
-                ls -la results 2>&1 | head -20
-              fi
+              find "results/$REPORT" -maxdepth 6 \( -name '*.json' -o -name '*.html' -o -type d \) 2>/dev/null | sort | head -80
               echo '```'
-              echo ""
             fi
-            echo "完整报告见本次运行的 Artifact：sitespeed-$REPORT"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 上传报告
+      - name: 上传数值
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: sitespeed-${{ env.REPORT }}
+          # 只传 summary.json、本次配置和日志（几 KB）；完整报告不上传
           # upload-artifact 不受 working-directory 影响，路径相对仓库根目录
           path: |
-            sitespeed/results/${{ env.REPORT }}/
+            sitespeed/results/${{ env.REPORT }}/summary.json
+            sitespeed/results/${{ env.REPORT }}/settings/
             sitespeed/logs/
           retention-days: 30
           if-no-files-found: warn
@@ -126,7 +99,7 @@ jobs:
           if [ "$code" = "0" ]; then
             echo "预算全部通过"
           elif ls results/$REPORT/*/index.html >/dev/null 2>&1; then
-            echo "::warning::性能预算不达标（退出码 $code），详见 Summary 和报告"
+            echo "::warning::性能预算不达标（退出码 $code），未达标项见“测速”步骤日志"
           else
             echo "::error::测速执行失败（退出码 ${code:-无}），请查看“测速”步骤日志"
             exit 1

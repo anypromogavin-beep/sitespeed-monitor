@@ -184,8 +184,8 @@ def sitespeed_legend(last_run):
     def dot(c, text):
         return (f'<span style="display:inline-block;padding:1px 8px;border-radius:10px;background:{c[1]};'
                 f'color:{c[0]};margin-right:6px;">{text}</span>')
-    link = (f'；本期完整报告（瀑布图、视频）：<a href="{html.escape(last_run["html_url"])}" style="color:#1a73e8;">'
-            f'GitHub 运行 #{last_run["run_number"]}</a>（Artifacts 保留 30 天）' if last_run else "")
+    link = (f'；本期运行：<a href="{html.escape(last_run["html_url"])}" style="color:#1a73e8;">'
+            f'GitHub 运行 #{last_run["run_number"]}</a>' if last_run else "")
     lines = [
         "Speed Index：" + dot(GOOD, "≤1.3s") + dot(AVG, "≤2.3s") + dot(POOR, ">2.3s") + "（按 Desktop 阈值着色）",
         "<b>First View</b>：空缓存首次访问；<b>Repeat View</b>：同一浏览器预热后再次访问（热缓存），口径同 WebPageTest。",
