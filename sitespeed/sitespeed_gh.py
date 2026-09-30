@@ -15,7 +15,7 @@
   python sitespeed_gh.py summary                    # 不联网，只重新汇总 downloads/ 下已有的报告
   python sitespeed_gh.py runs                       # 查看最近的运行记录
 
-退出码: 0=成功; 非0=出错，或 measure / run 时预算不达标、执行失败
+退出码: 0=成功; 非0=出错，或 measure 时预算不达标/执行失败、run 时 GitHub 上测速执行失败（预算不达标不算）
 """
 
 import argparse
@@ -362,10 +362,11 @@ def cmd_trigger(gh, args):
         print(f"[{datetime.now():%H:%M:%S}] 状态: {run['status']}")
 
     ok = run["conclusion"] == "success"
+    # 工作流只在测速执行失败时才判失败；预算不达标仍是 success（运行页面上有黄色 Warning）
     if ok:
-        print(f"运行 #{run['run_number']} 完成：预算全部通过")
+        print(f"运行 #{run['run_number']} 完成")
     else:
-        print(f"运行 #{run['run_number']} 结束：{run['conclusion']}（预算不达标或执行失败），详见 {run['html_url']}")
+        print(f"运行 #{run['run_number']} 结束：{run['conclusion']}（测速执行失败），详见 {run['html_url']}")
 
     downloaded = []
     if args.fetch:

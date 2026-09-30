@@ -15,7 +15,7 @@
   python perf_report.py --to a@x.com      测试发送：只发给指定收件人（忽略 cc/bcc）
 
 URL 只在 pagespeed/config.json 的 urls 里维护；sitespeed 只测其中站点为 US 的页面。
-退出码: 0=两边都拿到数据并已发送(或已生成预览)，sitespeed 预算不达标不算失败;
+退出码: 0=两边都拿到数据并已发送(或已生成预览)，sitespeed 预算是否达标不影响;
         1=有一边失败(邮件仍会发送)或两边都失败(不发送)
 """
 import argparse
@@ -73,7 +73,7 @@ def run_checks(cfg):
     if ss_proc:
         if ss_proc.poll() is None:
             print("\n[WebPageTest] PageSpeed 已完成，等待 GitHub 测速结束...")
-        ss_proc.wait()  # 成败由 last_run.json 判断，退出码非 0 可能只是预算不达标
+        ss_proc.wait()  # 成败由 last_run.json 是否拿到报告判断
         tail = ss_log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:]
         print("[WebPageTest] 结束，日志末尾:\n  " + "\n  ".join(tail))
     return psi_rc == 0, ss_proc is not None, ss_log
@@ -163,13 +163,9 @@ def sitespeed_legend(last_run):
             f'font-size:12px;line-height:22px;color:{C_MUTED};">' + "<br>".join(lines) + "</div>")
 
 
-def sitespeed_section(periods_n, last_run, budget_failed=False):
+def sitespeed_section(periods_n, last_run):
     periods = sitespeed_periods(periods_n)
     parts = [part_title("WebPageTest", "sitespeed.io · First View / Repeat View")]
-    if budget_failed:
-        parts.append(f'<div style="margin-top:12px;padding:8px 12px;background:{AVG[1]};color:{AVG[0]};'
-                     f'border-radius:6px;font-size:12px;">本次有指标未达到 sitespeed.io 性能预算（sitespeed/settings.json），'
-                     f'数据完整，未达标明细见 GitHub 报告的 Budget 页。</div>')
     if not periods:
         parts.append(f'<div style="margin-top:12px;color:{C_MUTED};">暂无 WebPageTest 数据</div>')
         return "".join(parts)
@@ -203,14 +199,12 @@ def main():
     start = time.time()
     notices = []
     psi_ok = ss_ok = True
-    budget_failed = False
     if not args.no_run:
         psi_ok, ss_ran, ss_log = run_checks(cfg)
     last_run = json.loads(ss.LAST_RUN.read_text(encoding="utf-8")) if ss.LAST_RUN.exists() else None
     if not args.no_run:
-        # sitespeed 退出码非 0 可能只是预算不达标；以是否拿到本次报告判断成败（没有 US 页面而跳过不算失败）
+        # 以是否拿到本次报告判断成败（没有 US 页面而跳过不算失败）；预算是否达标不在邮件里体现
         ss_ok = not ss_ran or bool(last_run and last_run.get("artifacts"))
-        budget_failed = ss_ok and last_run["conclusion"] != "success"
         if not psi_ok:
             notices.append("PageSpeed 本次检测失败，下方 PageSpeed 部分可能是上一期的数据，请查看控制台输出。")
         if not ss_ok:
@@ -227,7 +221,7 @@ def main():
     periods = cfg["report_periods"]
     body, days = psi_report.build_html(
         data, periods, title=TITLE, heading="PageSpeed Insights", notice=notice_box(notices),
-        extra=sitespeed_section(periods, last_run, budget_failed))
+        extra=sitespeed_section(periods, last_run))
     day = days[-1]
     subject = cfg["mail"]["subject"].format(week=psi_report.iso_week(day), date=f"{day[5:7]}/{day[8:10]}/{day[:4]}")
 

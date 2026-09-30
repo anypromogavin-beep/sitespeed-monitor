@@ -8,7 +8,7 @@
 | 文件 | 作用 |
 |---|---|
 | `urls.txt` | 单独运行时默认测的页面，一行一个（用 `--urls` 直接传 URL 时不读它） |
-| `settings.json` | 全部配置：`sitespeed` 部分是测试参数（次数、浏览器、视口、网速模拟、保存 JSON 数据）；`budget.firstView` / `budget.repeatView` 是两种视图的性能预算，超标时本次运行标红 |
+| `settings.json` | 全部配置：`sitespeed` 部分是测试参数（次数、浏览器、视口、网速模拟、保存 JSON 数据）；`budget.firstView` / `budget.repeatView` 是两种视图的性能预算，超标时运行页面显示黄色 Warning（不标红、邮件里不提示） |
 | `repeat-view.mjs` | Repeat View 脚本：每个 URL 先预热一次，切到空白页，再测第二次加载 |
 | `../.github/workflows/sitespeed.yml` | GitHub Actions 配置（在仓库根目录）：手动触发、在本目录下执行、Speed Index 汇总、上传报告 |
 | `sitespeed_gh.py` | 全部逻辑：执行测速（GitHub Actions 调用）；本机触发运行、等待完成、下载报告、汇总到 `history.csv` |
@@ -20,7 +20,7 @@
 ## GitHub Actions
 - 只手动触发：本机 `python sitespeed_gh.py run`，或在仓库 Actions 页面选 sitespeed → Run workflow，可选 View 和 URL 文件
 - 每次运行的 Summary 里有 First View / Repeat View 的 Speed Index 汇总表；完整报告在 Artifact `sitespeed-gh-<运行号>` 里，保留 30 天
-- 预算不达标或执行失败时，本次运行标红，GitHub 会按通知设置发邮件
+- 只有测速执行失败（没生成报告）时本次运行才标红，GitHub 会按通知设置发邮件；预算不达标只在运行页面显示黄色 Warning，运行仍为成功
 
 注意：
 - 运行机在美国，只能测公网可访问的站点
@@ -49,7 +49,7 @@
 | `python sitespeed_gh.py runs` | 查看最近的运行记录 |
 | `python sitespeed_gh.py measure` | 用 Docker 直接执行一轮测速（GitHub Actions 调用的就是它）；本机装了 Docker 也能跑，报告在 `results\<时间戳>\`，可加 `--view`、`--url-file`、`--keep-days` |
 
-报告下载到 `downloads\sitespeed-gh-<运行号>\`，打开其中的 `first-view/index.html`、`repeat-view/index.html` 看瀑布图和视频；`history.csv` 用 Excel 直接打开。`run` 在运行失败或预算不达标时退出码为 1。
+报告下载到 `downloads\sitespeed-gh-<运行号>\`，打开其中的 `first-view/index.html`、`repeat-view/index.html` 看瀑布图和视频；`history.csv` 用 Excel 直接打开。`run` 只在 GitHub 上测速执行失败时退出码为 1，预算不达标不影响。
 
 ## 调整
 - **预算阈值**：按实际结果改 `settings.json` 里的 `budget.firstView`、`budget.repeatView`
