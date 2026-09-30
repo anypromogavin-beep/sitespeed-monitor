@@ -1,0 +1,47 @@
+{
+  "sitespeed": {
+    "browsertime": {
+      "iterations": 3,
+      "browser": "chrome",
+      "viewPort": "1366x768",
+      "connectivity": {
+        "profile": "native"
+      },
+      "video": true,
+      "visualMetrics": true
+    },
+    "html": {
+      "showAllWaterfallSummary": true
+    },
+    "plugins": {
+      "add": ["analysisstorer"]
+    }
+  },
+  "budget": {
+    "firstView": {
+      "timings": {
+        "firstContentfulPaint": 2000,
+        "largestContentfulPaint": 3000,
+        "SpeedIndex": 3000,
+        "fullyLoaded": 10000
+      },
+      "requests": {
+        "total": 200
+      },
+      "transferSize": {
+        "total": 5000000
+      },
+      "score": {
+        "performance": 70
+      }
+    },
+    "repeatView": {
+      "timings": {
+        "firstContentfulPaint": 1500,
+        "largestContentfulPaint": 2000,
+        "SpeedIndex": 2000,
+        "fullyLoaded": 6000
+      }
+    }
+  }
+}

@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""sitespeed.io 测速工具：执行测速，以及在本机触发 GitHub Actions 运行、下载报告、汇总 Speed Index。
+
+只依赖 Python 标准库。GitHub 相关命令的 Token 从环境变量 GH_TOKEN（或 GITHUB_TOKEN）读取：
+  - 下载报告 / 查看运行记录：Fine-grained Token，本仓库 Actions: Read-only
+  - 触发运行：Actions: Read and write
+
+用法:
+  python sitespeed_gh.py measure                    # 用 Docker 执行一轮测速(First View + Repeat View)；GitHub Actions 调用的就是它
+  python sitespeed_gh.py run                        # 触发 → 等待完成 → 下载本次报告 → 汇总到 history.csv（最常用）
+  python sitespeed_gh.py run --view Repeat          # 只测 Repeat View
+  python sitespeed_gh.py trigger                    # 只触发，不等待
+  python sitespeed_gh.py fetch --count 30           # 下载最近 30 次报告并汇总
+  python sitespeed_gh.py summary                    # 不联网，只重新汇总 downloads/ 下已有的报告
+  python sitespeed_gh.py runs                       # 查看最近的运行记录
+
+退出码: 0=成功; 非0=出错，或 measure / run 时预算不达标、执行失败
+"""
+
+import argparse
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DOWNLOADS = ROOT / "downloads"
+HISTORY = ROOT / "history.csv"
+RESULTS = ROOT / "results"
+LOGS = ROOT / "logs"
+SETTINGS = ROOT / "settings.json"
+
+DEFAULT_IMAGE = "sitespeedio/sitespeed.io:latest"
+# 两种视图的差异：First View 直接测 URL 列表(每次迭代都是全新浏览器，即冷缓存)；
+# Repeat View 用 repeat-view.mjs 先预热再测量(脚本从环境变量 URL_FILE 读 URL 列表)
+# budget 对应 settings.json 里 budget 下的键
+MEASURE_VIEWS = {
+    "First": {"dir": "first-view", "budget": "firstView", "target": lambda url_file: [url_file]},
+    "Repeat": {"dir": "repeat-view", "budget": "repeatView", "target": lambda url_file: ["--multi", "repeat-view.mjs"]},
+}
+
+API = "https://api.github.com"
+DEFAULT_REPO = "anypromogavin-beep/sitespeed-monitor"
+WORKFLOW = "sitespeed.yml"
+ARTIFACT_PREFIX = "sitespeed-gh-"
+VIEWS = ("first-view", "repeat-view")
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+CSV_FIELDS = ["Run", "Time", "View", "Url", "SpeedIndex", "FirstVisualChange", "LastVisualChange"]
+
+
+class ToolError(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # 下载报告时 GitHub 返回 302 到存储地址；urllib 默认会把 Authorization 头带过去导致被拒，所以手动处理跳转
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class GitHub:
+    def __init__(self, repo, token):
+        if not token:
+            raise ToolError("未找到 GitHub Token，请先设置环境变量 GH_TOKEN")
+        self.repo = repo
+        self.token = token
+        self._opener = urllib.request.build_opener(_NoRedirect)
+
+    def _request(self, method, path, body=None):
+        url = path if path.startswith("http") else f"{API}/repos/{self.repo}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "sitespeed-monitor",
+        })
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with self._opener.open(req, timeout=60) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            if e.code in REDIRECT_CODES:
+                return e.code, e.headers, b""
+            hint = {
+                401: "Token 无效或已过期",
+                403: "Token 权限不足（触发运行需要 Actions: Read and write）",
+                404: "找不到仓库或工作流：检查仓库名，以及 Token 是否授权了该仓库",
+            }.get(e.code, "")
+            detail = e.read().decode("utf-8", "replace")[:300]
+            raise ToolError(f"GitHub API {method} {url} 返回 {e.code} {hint}\n{detail}") from None
+        except urllib.error.URLError as e:
+            raise ToolError(f"连接 GitHub 失败: {e.reason}") from None
+
+    def get(self, path):
+        _, _, raw = self._request("GET", path)
+        return json.loads(raw) if raw else {}
+
+    def post(self, path, body):
+        self._request("POST", path, body)
+
+    def download(self, path, dest):
+        status, headers, raw = self._request("GET", path)
+        if status in REDIRECT_CODES:
+            # 跳转后的存储地址自带签名，不能再带 Authorization 头
+            with urllib.request.urlopen(headers["Location"], timeout=600) as resp, open(dest, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        else:
+            Path(dest).write_bytes(raw)
+
+
+def local_time(iso):
+    """GitHub 返回的 UTC 时间 → 本地时间字符串"""
+    if not iso:
+        return ""
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+# ---------- 下载与汇总 ----------
+
+def download_artifact(gh, artifact):
+    dest = DOWNLOADS / artifact["name"]
+    if dest.exists():
+        print(f"已下载过，跳过: {artifact['name']}")
+        return
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    zip_path = DOWNLOADS / f"{artifact['name']}.zip"
+    part = DOWNLOADS / f"{artifact['name']}.part"
+    print(f"下载 {artifact['name']} ({artifact['size_in_bytes'] / 1048576:.1f} MB)")
+    gh.download(artifact["archive_download_url"], zip_path)
+    # 先解压到临时目录再改名，避免中途失败留下不完整的目录被当成"已下载"
+    shutil.rmtree(part, ignore_errors=True)
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(part)
+    zip_path.unlink()
+    (part / "artifact.json").write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
+    part.rename(dest)
+
+
+def summarize():
+    rows = []
+    dirs = sorted(d for d in DOWNLOADS.glob(f"{ARTIFACT_PREFIX}*") if d.is_dir() and not d.name.endswith(".part")) \
+        if DOWNLOADS.exists() else []
+    for d in dirs:
+        meta_file = d / "artifact.json"
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+        run = d.name[len("sitespeed-"):]
+        for view in VIEWS:
+            for f in sorted(d.rglob("browsertime.pageSummary.json")):
+                if view not in f.parts:
+                    continue
+                data = json.loads(f.read_text(encoding="utf-8"))
+                vm = data.get("statistics", {}).get("visualMetrics", {})
+                rows.append({
+                    "Run": run,
+                    "Time": local_time(meta.get("created_at")),
+                    "View": view,
+                    "Url": data.get("info", {}).get("url", ""),
+                    "SpeedIndex": vm.get("SpeedIndex", {}).get("median", ""),
+                    "FirstVisualChange": vm.get("FirstVisualChange", {}).get("median", ""),
+                    "LastVisualChange": vm.get("LastVisualChange", {}).get("median", ""),
+                })
+
+    if not rows:
+        print("没有可汇总的数据（报告里没有 browsertime.pageSummary.json，早于开启 analysisstorer 的运行会是这样）")
+        return rows
+
+    rows.sort(key=lambda r: (r["Time"], r["Run"], r["View"], r["Url"]))
+    # utf-8-sig：Excel 直接打开不乱码
+    with open(HISTORY, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+
+    print_table(rows)
+    print(f"已汇总 {len(rows)} 行到 {HISTORY}")
+    return rows
+
+
+def print_table(rows):
+    widths = {k: max(len(k), *(len(str(r[k])) for r in rows)) for k in CSV_FIELDS}
+    print("  ".join(k.ljust(widths[k]) for k in CSV_FIELDS))
+    print("  ".join("-" * widths[k] for k in CSV_FIELDS))
+    for r in rows:
+        print("  ".join(str(r[k]).ljust(widths[k]) for k in CSV_FIELDS))
+
+
+# ---------- 子命令 ----------
+
+def load_settings():
+    try:
+        settings = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ToolError(f"找不到配置文件 {SETTINGS}") from None
+    except json.JSONDecodeError as e:
+        raise ToolError(f"{SETTINGS.name} 格式错误: 第 {e.lineno} 行第 {e.colno} 列 {e.msg}") from None
+    for key in ("sitespeed", "budget"):
+        if key not in settings:
+            raise ToolError(f"{SETTINGS.name} 缺少 {key} 部分")
+    return settings
+
+
+def write_view_config(settings, name, view):
+    """sitespeed.io 要求测试参数和预算是单独的文件：从 settings.json 拆出本视图用的两份，
+    放在 results/<name>/settings/ 下(随报告一起归档，也记录了这次用的参数)，返回容器内的配置文件路径"""
+    v = MEASURE_VIEWS[view]
+    if v["budget"] not in settings["budget"]:
+        raise ToolError(f"{SETTINGS.name} 的 budget 下缺少 {v['budget']}")
+    rel_dir = f"results/{name}/settings"
+    (ROOT / rel_dir).mkdir(parents=True, exist_ok=True)
+
+    budget_rel = f"{rel_dir}/{v['dir']}.budget.json"
+    (ROOT / budget_rel).write_text(json.dumps({"budget": settings["budget"][v["budget"]]}, indent=2), encoding="utf-8")
+
+    config = json.loads(json.dumps(settings["sitespeed"]))  # 深拷贝，避免两个视图互相影响
+    # 用容器内绝对路径，不依赖 sitespeed.io 按工作目录还是按配置文件目录解析相对路径
+    config.setdefault("budget", {})["configPath"] = f"/sitespeed.io/{budget_rel}"
+    config_rel = f"{rel_dir}/{v['dir']}.config.json"
+    (ROOT / config_rel).write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return f"/sitespeed.io/{config_rel}"
+
+
+def cmd_measure(args):
+    if not shutil.which("docker"):
+        raise ToolError("未找到 docker 命令，请先安装并启动 Docker")
+
+    settings = load_settings()
+    name = args.report_name or datetime.now().strftime("%Y%m%d-%H%M%S")
+    views = ["First", "Repeat"] if args.view == "All" else [args.view]
+    RESULTS.mkdir(exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
+
+    code = 0
+    with open(LOGS / f"run-{name}.log", "w", encoding="utf-8") as log:
+        def out(msg):
+            print(msg, flush=True)
+            log.write(msg + "\n")
+            log.flush()
+
+        for view in views:
+            v = MEASURE_VIEWS[view]
+            out_dir = f"results/{name}/{v['dir']}"
+            cmd = [
+                "docker", "run", "--rm", "--shm-size=1g",
+                "-e", f"URL_FILE={args.url_file}",
+                "-v", f"{ROOT}:/sitespeed.io",
+                args.image,
+                "--config", write_view_config(settings, name, view),
+                "--outputFolder", out_dir,
+            ]
+            if args.junit:
+                cmd += ["--budget.output", "junit"]
+            cmd += v["target"](args.url_file)
+
+            out(f"[{name}] 开始测速 {view} View: {args.url_file}")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace")
+            for line in proc.stdout:
+                out(line.rstrip("\n"))
+            rc = proc.wait()
+
+            if rc == 0:
+                out(f"{view} View 完成，预算全部通过。报告: {out_dir}/index.html")
+            else:
+                out(f"{view} View 结束，退出码 {rc}（预算不达标或执行失败）。报告: {out_dir}/index.html")
+                code = code or rc
+
+    # 清理过期报告和日志
+    cutoff = time.time() - args.keep_days * 86400
+    for d in RESULTS.iterdir():
+        if d.is_dir() and d.stat().st_mtime < cutoff:
+            shutil.rmtree(d, ignore_errors=True)
+    for f in LOGS.iterdir():
+        if f.is_file() and f.stat().st_mtime < cutoff:
+            f.unlink(missing_ok=True)
+
+    return code
+
+
+def cmd_trigger(gh, args):
+    base = f"/actions/workflows/{WORKFLOW}"
+
+    def dispatch_runs():
+        return gh.get(f"{base}/runs?event=workflow_dispatch&per_page=20").get("workflow_runs", [])
+
+    before = {r["id"] for r in dispatch_runs()}
+    gh.post(f"{base}/dispatches", {"ref": args.ref, "inputs": {"view": args.view, "url_file": args.url_file}})
+    print(f"已触发 {WORKFLOW}（分支 {args.ref}, View={args.view}, UrlFile={args.url_file}）")
+
+    if not args.wait:
+        print(f"查看进度: https://github.com/{gh.repo}/actions/workflows/{WORKFLOW}")
+        return 0
+
+    # 触发后运行记录要几秒才出现；用触发前的 id 集合识别新运行
+    run = None
+    for _ in range(30):
+        time.sleep(5)
+        new = [r for r in dispatch_runs() if r["id"] not in before]
+        if new:
+            run = max(new, key=lambda r: r["created_at"])
+            break
+    if not run:
+        raise ToolError("触发后 150 秒内没找到新的运行记录，请到 GitHub Actions 页面确认")
+    print(f"运行 #{run['run_number']}: {run['html_url']}")
+
+    deadline = time.monotonic() + args.timeout * 60
+    while run["status"] != "completed":
+        if time.monotonic() > deadline:
+            raise ToolError(f"等待超过 {args.timeout} 分钟仍未完成，运行仍在继续: {run['html_url']}")
+        time.sleep(20)
+        run = gh.get(f"/actions/runs/{run['id']}")
+        print(f"[{datetime.now():%H:%M:%S}] 状态: {run['status']}")
+
+    ok = run["conclusion"] == "success"
+    if ok:
+        print(f"运行 #{run['run_number']} 完成：预算全部通过")
+    else:
+        print(f"运行 #{run['run_number']} 结束：{run['conclusion']}（预算不达标或执行失败），详见 {run['html_url']}")
+
+    if args.fetch:
+        artifacts = gh.get(f"/actions/runs/{run['id']}/artifacts").get("artifacts", [])
+        artifacts = [a for a in artifacts if a["name"].startswith(ARTIFACT_PREFIX)]
+        if not artifacts:
+            print("本次运行没有生成报告")
+        for a in artifacts:
+            download_artifact(gh, a)
+        summarize()
+
+    return 0 if ok else 1
+
+
+def cmd_fetch(gh, args):
+    artifacts = gh.get("/actions/artifacts?per_page=100").get("artifacts", [])
+    artifacts = [a for a in artifacts if a["name"].startswith(ARTIFACT_PREFIX) and not a.get("expired")]
+    artifacts.sort(key=lambda a: a["created_at"], reverse=True)
+    for a in artifacts[:args.count]:
+        download_artifact(gh, a)
+    summarize()
+    return 0
+
+
+def cmd_summary(args):
+    summarize()
+    return 0
+
+
+def cmd_runs(gh, args):
+    runs = gh.get(f"/actions/workflows/{WORKFLOW}/runs?per_page={args.count}").get("workflow_runs", [])
+    for r in runs:
+        result = r["conclusion"] or r["status"]
+        print(f"#{r['run_number']:<5} {local_time(r['created_at'])}  {r['event']:<17} {result:<12} {r['html_url']}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="sitespeed.io 测速工具：执行测速 / 操作 GitHub Actions")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub 仓库，默认 {DEFAULT_REPO}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_trigger_args(p):
+        p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")
+        p.add_argument("--url-file", default="urls.txt", help="URL 列表文件（需已推送到仓库），默认 urls.txt")
+        p.add_argument("--ref", default="main", help="分支，默认 main")
+        p.add_argument("--timeout", type=int, default=60, help="等待完成的最长分钟数，默认 60")
+
+    p = sub.add_parser("measure", help="用 Docker 执行一轮测速（GitHub Actions 调用它，本机装了 Docker 也能跑）")
+    p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")
+    p.add_argument("--url-file", default="urls.txt", help="URL 列表文件，默认 urls.txt")
+    p.add_argument("--report-name", default="", help="报告目录名，默认用时间戳")
+    p.add_argument("--image", default=DEFAULT_IMAGE, help=f"sitespeed.io 镜像，默认 {DEFAULT_IMAGE}")
+    p.add_argument("--keep-days", type=int, default=14, help="results/ 和 logs/ 保留天数，默认 14")
+    p.add_argument("--junit", action="store_true", help="同时输出 junit.xml 格式的预算结果")
+    p.set_defaults(func=cmd_measure, needs_github=False)
+
+    p = sub.add_parser("run", help="触发 → 等待完成 → 下载本次报告 → 汇总")
+    add_trigger_args(p)
+    p.set_defaults(func=cmd_trigger, wait=True, fetch=True)
+
+    p = sub.add_parser("trigger", help="触发运行")
+    add_trigger_args(p)
+    p.add_argument("--wait", action="store_true", help="等待运行完成")
+    p.add_argument("--fetch", action="store_true", help="完成后下载报告并汇总（需同时加 --wait）")
+    p.set_defaults(func=cmd_trigger)
+
+    p = sub.add_parser("fetch", help="下载最近的报告并汇总")
+    p.add_argument("--count", type=int, default=10, help="下载最近几次，默认 10")
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("summary", help="不联网，只重新汇总已下载的报告")
+    p.set_defaults(func=cmd_summary, needs_github=False)
+
+    p = sub.add_parser("runs", help="查看最近的运行记录")
+    p.add_argument("--count", type=int, default=10, help="显示最近几次，默认 10")
+    p.set_defaults(func=cmd_runs)
+
+    args = parser.parse_args()
+    try:
+        if not getattr(args, "needs_github", True):
+            return args.func(args)
+        gh = GitHub(args.repo, os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+        return args.func(gh, args)
+    except ToolError as e:
+        print(f"错误: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("已中断（已触发的 GitHub 运行不受影响）", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
