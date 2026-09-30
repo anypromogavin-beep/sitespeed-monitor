@@ -30,7 +30,10 @@
 
 **准备（只需一次）**
 1. GitHub → Settings → Developer settings → Fine-grained tokens 生成 Token：只选本仓库，权限 Actions 设为 **Read and write**（只下载结果时 Read-only 就够）
-2. 设为当前用户的环境变量 `GH_TOKEN`（设置后新开的终端才生效）
+2. 二选一存放 Token：
+   - 填到本目录的 `secrets.local.json` 的 `github_token` 里（该文件已在 `.gitignore` 中，不会被提交；万一被 git 跟踪，脚本会拒绝使用并提示）
+   - 或设为当前用户的环境变量 `GH_TOKEN`（设置后新开的终端才生效；环境变量优先于文件）
+   - **不要**放进 `settings.json`，它会被提交到 GitHub
 
 **命令**
 | 命令 | 作用 |

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """sitespeed.io 测速工具：执行测速，以及在本机触发 GitHub Actions 运行、下载报告、汇总 Speed Index。
 
-只依赖 Python 标准库。GitHub 相关命令的 Token 从环境变量 GH_TOKEN（或 GITHUB_TOKEN）读取：
+只依赖 Python 标准库。GitHub 相关命令的 Token 按顺序读取：环境变量 GH_TOKEN / GITHUB_TOKEN，
+再到本目录的 secrets.local.json（{"github_token": "..."}，已在 .gitignore 里，不会被提交）。Token 权限：
   - 下载报告 / 查看运行记录：Fine-grained Token，本仓库 Actions: Read-only
   - 触发运行：Actions: Read and write
 
@@ -37,6 +38,7 @@ HISTORY = ROOT / "history.csv"
 RESULTS = ROOT / "results"
 LOGS = ROOT / "logs"
 SETTINGS = ROOT / "settings.json"
+SECRETS = ROOT / "secrets.local.json"
 
 DEFAULT_IMAGE = "sitespeedio/sitespeed.io:latest"
 # 两种视图的差异：First View 直接测 URL 列表(每次迭代都是全新浏览器，即冷缓存)；
@@ -66,10 +68,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def get_token():
+    """环境变量优先；没有再读 secrets.local.json"""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token or not SECRETS.exists():
+        return token
+
+    # 防呆：Token 文件一旦被 git 跟踪，推送时就会泄露，直接拒绝使用
+    if shutil.which("git"):
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", SECRETS.name], cwd=ROOT,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        if tracked:
+            raise ToolError(f"{SECRETS.name} 已被 git 跟踪，Token 会随推送泄露！"
+                            f"请执行 git rm --cached {SECRETS.name}，并到 GitHub 作废这个 Token 后重新生成")
+
+    try:
+        return json.loads(SECRETS.read_text(encoding="utf-8")).get("github_token", "").strip()
+    except json.JSONDecodeError as e:
+        raise ToolError(f"{SECRETS.name} 格式错误: 第 {e.lineno} 行第 {e.colno} 列 {e.msg}") from None
+
+
 class GitHub:
     def __init__(self, repo, token):
         if not token:
-            raise ToolError("未找到 GitHub Token，请先设置环境变量 GH_TOKEN")
+            raise ToolError(f"未找到 GitHub Token：请设置环境变量 GH_TOKEN，或填写 {SECRETS.name} 里的 github_token")
         self.repo = repo
         self.token = token
         self._opener = urllib.request.build_opener(_NoRedirect)
@@ -406,7 +428,7 @@ def main():
     try:
         if not getattr(args, "needs_github", True):
             return args.func(args)
-        gh = GitHub(args.repo, os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+        gh = GitHub(args.repo, get_token())
         return args.func(gh, args)
     except ToolError as e:
         print(f"错误: {e}", file=sys.stderr)

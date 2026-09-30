@@ -1,6 +1,6 @@
 # sitespeed.io 定时测速（GitHub Actions）
 # 前提: 本目录(sitespeed-monitor)就是 Git 仓库根目录，本文件位于 .github/workflows/ 下
-# 运行机: GitHub 托管的 ubuntu-latest(位于美国)，自带 Docker 和 Python，测速由 sitespeed_gh.py measure 执行
+# 运行机: GitHub 托管的 ubuntu-24.04(位于美国)，自带 Docker 和 Python，测速由 sitespeed_gh.py measure 执行
 # 结果: 每次运行的 First View / Repeat View 报告作为 Artifact 保存 30 天；
 #       Speed Index 汇总写在运行页面的 Summary 里；预算不达标或执行失败时本次运行标红
 
@@ -27,13 +27,14 @@ concurrency:
 
 jobs:
   sitespeed:
-    runs-on: ubuntu-latest
+    # 固定系统版本：ubuntu-latest 会随 GitHub 升级切换，测速环境一变 Speed Index 就不可比
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       REPORT: gh-${{ github.run_number }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 拉取 sitespeed.io 镜像
         run: docker pull sitespeedio/sitespeed.io:latest
@@ -99,7 +100,7 @@ jobs:
 
       - name: 上传报告
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sitespeed-${{ env.REPORT }}
           path: |

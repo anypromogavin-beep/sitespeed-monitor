@@ -3,3 +3,5 @@ logs/
 sitespeed-gh-*/
 downloads/
 history.csv
+# 本机 Token，绝不能提交
+secrets.local.json
