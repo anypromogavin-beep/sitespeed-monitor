@@ -39,8 +39,8 @@ import send_report as psi_report  # noqa: E402
 import sitespeed_gh as ss  # noqa: E402
 from common import load_config, page_type  # noqa: E402
 from psi_monitor import fmt_duration, site_of  # noqa: E402
-from send_report import (C_HEAD, C_LINE, C_MUTED, FONT, GOOD, AVG, POOR, PAGES,  # noqa: E402
-                         badge, delta, part_title, section_title, td, th)
+from send_report import (C_HEAD, C_MUTED, FONT, GOOD, AVG, POOR, PAGES,  # noqa: E402
+                         badge, part_title, td, th)
 
 SITESPEED_SITE = "US"
 SS_VIEWS = [("first-view", "First View", "#e8f0fe"), ("repeat-view", "Repeat View", "#e6f4ea")]
@@ -98,30 +98,6 @@ def si_seconds(cells, page, view):
     return r["SpeedIndex"] / 1000 if r else None
 
 
-def sitespeed_summary(cur, prev):
-    out = [f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:13px;{FONT}">',
-           "<tr>" + th("Site", f"background:{C_HEAD};") + th("页面", f"background:{C_HEAD};text-align:left;")]
-    for _, name, bg in SS_VIEWS:
-        out.append(th(f"{name}<br><span style='font-weight:400;font-size:11px;color:{C_MUTED};'>Speed Index</span>",
-                      f"background:{bg};"))
-    out.append("</tr>")
-    for i, page in enumerate(PAGES):
-        any_row = next((cur.get((page, v)) for v, _, _ in SS_VIEWS if cur.get((page, v))), None)
-        url = any_row["Url"] if any_row else ""
-        name = (f'<a href="{html.escape(url)}" style="color:#1a73e8;text-decoration:none;">{page}</a>' if url else page)
-        out.append("<tr>")
-        if i == 0:
-            out.append(td(f"<b>{SITESPEED_SITE}</b>", f"border-right:1px solid {C_LINE};").replace(
-                "<td ", f'<td rowspan="{len(PAGES)}" ', 1))
-        out.append(td(name, "text-align:left;"))
-        for view, _, _ in SS_VIEWS:
-            v = si_seconds(cur, page, view)
-            out.append(td(badge(v, "si", "PC") + delta(v, si_seconds(prev, page, view), "si")))
-        out.append("</tr>")
-    out.append("</table>")
-    return "".join(out)
-
-
 def sitespeed_trend(periods):
     out = [f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:12px;{FONT}">',
            "<tr>" + th("日期", f"background:{C_HEAD};").replace("<th ", '<th rowspan="2" ', 1)]
@@ -157,7 +133,6 @@ def sitespeed_legend(last_run):
         "Speed Index：" + dot(GOOD, "≤1.3s") + dot(AVG, "≤2.3s") + dot(POOR, ">2.3s") + "（按 Desktop 阈值着色）",
         "<b>First View</b>：空缓存首次访问；<b>Repeat View</b>：同一浏览器预热后再次访问（热缓存），口径同 WebPageTest。",
         "测试条件：GitHub 美国运行机，Chrome 桌面 1366×768，不限速，每项为连续 3 次的中位数" + link + "。",
-        "与上方 PageSpeed 的测试条件不同（PageSpeed Mobile 模拟低速 4G），两者数值不能直接比较，请各自看趋势。",
     ]
     return (f'<div style="margin-top:24px;padding:12px 14px;background:{C_HEAD};border-radius:6px;'
             f'font-size:12px;line-height:22px;color:{C_MUTED};">' + "<br>".join(lines) + "</div>")
@@ -169,11 +144,7 @@ def sitespeed_section(periods_n, last_run):
     if not periods:
         parts.append(f'<div style="margin-top:12px;color:{C_MUTED};">暂无 WebPageTest 数据</div>')
         return "".join(parts)
-    cur_day, _, cur = periods[-1]
-    prev = periods[-2][2] if len(periods) > 1 else None
-    prev_note = f"对比上期 {periods[-2][0][5:7]}/{periods[-2][0][8:10]}" if prev else "暂无上期数据"
-    parts += [section_title("本期结果", prev_note), sitespeed_summary(cur, prev),
-              section_title(f"近 {len(periods)} 期趋势"), sitespeed_trend(periods), sitespeed_legend(last_run)]
+    parts += [sitespeed_trend(periods), sitespeed_legend(last_run)]
     return "".join(parts)
 
 
@@ -220,7 +191,7 @@ def main():
 
     periods = cfg["report_periods"]
     body, days = psi_report.build_html(
-        data, periods, title=TITLE, heading="PageSpeed Insights", notice=notice_box(notices),
+        data, periods, title=TITLE, heading="PageSpeed Insights", notice=notice_box(notices), compact=True,
         extra=sitespeed_section(periods, last_run))
     day = days[-1]
     subject = cfg["mail"]["subject"].format(week=psi_report.iso_week(day), date=f"{day[5:7]}/{day[8:10]}/{day[:4]}")

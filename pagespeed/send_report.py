@@ -189,7 +189,8 @@ def trend_table(data, days):
     return "".join(out)
 
 
-def legend():
+def legend(compact=False):
+    """compact: 合并邮件只有趋势表、没有 ▲▼ 对比，不显示那行说明。"""
     def dot(c, text):
         return (f'<span style="display:inline-block;padding:1px 8px;border-radius:10px;background:{c[1]};'
                 f'color:{c[0]};margin-right:6px;">{text}</span>')
@@ -200,6 +201,8 @@ def legend():
         "每项为同一页面连续检测 3 次的中位数；▲▼ 为与上期对比，绿色表示变好、红色表示变差。",
         "数据来源：Google PageSpeed Insights API（Lighthouse 实验室数据，Mobile 模拟低速 4G）。",
     ]
+    if compact:
+        del lines[2]
     return (f'<div style="margin-top:24px;padding:12px 14px;background:{C_HEAD};border-radius:6px;'
             f'font-size:12px;line-height:22px;color:{C_MUTED};">' + "<br>".join(lines) + "</div>")
 
@@ -217,14 +220,20 @@ def part_title(text, note=""):
             f'font-size:18px;font-weight:600;color:#1a73e8;">{text}{note_html}</div>')
 
 
-def build_html(data, periods, title="PageSpeed 性能周报", heading="", extra="", notice=""):
+def build_html(data, periods, title="PageSpeed 性能周报", heading="", extra="", notice="", compact=False):
     """heading: PageSpeed 部分的大标题（合并邮件用）；extra: 追加在 PageSpeed 部分之后的 HTML；
-    notice: 放在最前面的提示（如某项检测失败）。"""
+    notice: 放在最前面的提示（如某项检测失败）；
+    compact: 合并邮件用，只保留趋势表（不要本期结果表和各小标题）。"""
     days = sorted(data)[-periods:]
     cur = data[days[-1]]
     prev = data[days[-2]] if len(days) > 1 else None
     prev_note = f"对比上期 {days[-2][5:7]}/{days[-2][8:10]}" if prev else "暂无上期数据"
 
+    if compact:
+        content = [trend_table(data, days), legend(compact=True)]
+    else:
+        content = [section_title("本期结果", prev_note), summary_table(cur, prev),
+                   section_title(f"近 {len(days)} 期趋势"), trend_table(data, days), legend()]
     body = [
         f'<div style="{FONT}color:{C_TEXT};max-width:960px;">',
         f'<div style="padding:18px 20px;background:#1a73e8;border-radius:8px 8px 0 0;color:#fff;">'
@@ -232,11 +241,7 @@ def build_html(data, periods, title="PageSpeed 性能周报", heading="", extra=
         f'<div style="padding:4px 20px 20px;border:1px solid {C_LINE};border-top:none;border-radius:0 0 8px 8px;">',
         notice,
         part_title(heading) if heading else "",
-        section_title("本期结果", prev_note),
-        summary_table(cur, prev),
-        section_title(f"近 {len(days)} 期趋势"),
-        trend_table(data, days),
-        legend(),
+        *content,
         extra,
         "</div></div>",
     ]
