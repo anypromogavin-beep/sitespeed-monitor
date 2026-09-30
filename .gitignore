@@ -1,7 +1,14 @@
-results/
-logs/
-sitespeed-gh-*/
-downloads/
-history.csv
-# 本机 Token，绝不能提交
-secrets.local.json
+# ---- 本机密钥 / 配置，绝不能提交 ----
+pagespeed/config.json
+sitespeed/secrets.local.json
+
+# ---- 运行产物 ----
+__pycache__/
+report_preview.html
+/logs/
+pagespeed/psi_results.csv
+sitespeed/results/
+sitespeed/logs/
+sitespeed/downloads/
+sitespeed/history.csv
+sitespeed/last_run.json

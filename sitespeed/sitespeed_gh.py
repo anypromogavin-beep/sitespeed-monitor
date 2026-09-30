@@ -38,6 +38,7 @@ HISTORY = ROOT / "history.csv"
 RESULTS = ROOT / "results"
 LOGS = ROOT / "logs"
 SETTINGS = ROOT / "settings.json"
+LAST_RUN = ROOT / "last_run.json"
 SECRETS = ROOT / "secrets.local.json"
 
 DEFAULT_IMAGE = "sitespeedio/sitespeed.io:latest"
@@ -261,6 +262,14 @@ def cmd_measure(args):
     RESULTS.mkdir(exist_ok=True)
     LOGS.mkdir(exist_ok=True)
 
+    # 直接指定了 URL 时，写成本次报告里的 URL 文件（也记录了这次测了哪些页面），不再读 --url-file
+    urls = (args.urls or "").split()
+    if urls:
+        url_rel = f"results/{name}/settings/urls.txt"
+        (ROOT / url_rel).parent.mkdir(parents=True, exist_ok=True)
+        (ROOT / url_rel).write_text("\n".join(urls) + "\n", encoding="utf-8")
+        args.url_file = url_rel
+
     code = 0
     with open(LOGS / f"run-{name}.log", "w", encoding="utf-8") as log:
         def out(msg):
@@ -315,8 +324,12 @@ def cmd_trigger(gh, args):
         return gh.get(f"{base}/runs?event=workflow_dispatch&per_page=20").get("workflow_runs", [])
 
     before = {r["id"] for r in dispatch_runs()}
-    gh.post(f"{base}/dispatches", {"ref": args.ref, "inputs": {"view": args.view, "url_file": args.url_file}})
-    print(f"已触发 {WORKFLOW}（分支 {args.ref}, View={args.view}, UrlFile={args.url_file}）")
+    inputs = {"view": args.view, "url_file": args.url_file}
+    if args.urls:
+        inputs["urls"] = "\n".join(args.urls)
+    gh.post(f"{base}/dispatches", {"ref": args.ref, "inputs": inputs})
+    target = f"{len(args.urls)} 个 URL" if args.urls else f"UrlFile={args.url_file}"
+    print(f"已触发 {WORKFLOW}（分支 {args.ref}, View={args.view}, {target}）")
 
     if not args.wait:
         print(f"查看进度: https://github.com/{gh.repo}/actions/workflows/{WORKFLOW}")
@@ -348,6 +361,7 @@ def cmd_trigger(gh, args):
     else:
         print(f"运行 #{run['run_number']} 结束：{run['conclusion']}（预算不达标或执行失败），详见 {run['html_url']}")
 
+    downloaded = []
     if args.fetch:
         artifacts = gh.get(f"/actions/runs/{run['id']}/artifacts").get("artifacts", [])
         artifacts = [a for a in artifacts if a["name"].startswith(ARTIFACT_PREFIX)]
@@ -355,7 +369,18 @@ def cmd_trigger(gh, args):
             print("本次运行没有生成报告")
         for a in artifacts:
             download_artifact(gh, a)
+            downloaded.append(a["name"])
         summarize()
+
+    # 记录本次运行，供 perf_report.py 生成邮件时读取
+    LAST_RUN.write_text(json.dumps({
+        "run_id": run["id"],
+        "run_number": run["run_number"],
+        "html_url": run["html_url"],
+        "conclusion": run["conclusion"],
+        "finished_at": run.get("updated_at"),
+        "artifacts": downloaded,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return 0 if ok else 1
 
@@ -390,13 +415,15 @@ def main():
 
     def add_trigger_args(p):
         p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")
-        p.add_argument("--url-file", default="urls.txt", help="URL 列表文件（需已推送到仓库），默认 urls.txt")
+        p.add_argument("--url-file", default="urls.txt", help="URL 列表文件（sitespeed/ 下，需已推送到仓库），默认 urls.txt")
+        p.add_argument("--urls", nargs="+", help="直接指定要测的 URL（不用推送），指定后忽略 --url-file")
         p.add_argument("--ref", default="main", help="分支，默认 main")
         p.add_argument("--timeout", type=int, default=60, help="等待完成的最长分钟数，默认 60")
 
     p = sub.add_parser("measure", help="用 Docker 执行一轮测速（GitHub Actions 调用它，本机装了 Docker 也能跑）")
     p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")
     p.add_argument("--url-file", default="urls.txt", help="URL 列表文件，默认 urls.txt")
+    p.add_argument("--urls", default="", help="直接指定 URL，空格或换行分隔；非空时忽略 --url-file")
     p.add_argument("--report-name", default="", help="报告目录名，默认用时间戳")
     p.add_argument("--image", default=DEFAULT_IMAGE, help=f"sitespeed.io 镜像，默认 {DEFAULT_IMAGE}")
     p.add_argument("--keep-days", type=int, default=14, help="results/ 和 logs/ 保留天数，默认 14")
