@@ -202,7 +202,8 @@ def legend(compact=False):
         "数据来源：Google PageSpeed Insights API（Lighthouse 实验室数据，Mobile 模拟低速 4G）。",
     ]
     if compact:
-        del lines[2]
+        del lines[2]  # 合并邮件没有 ▲▼ 对比；"中位数"说明并到数据来源这一行
+        lines[-1] += "每项为连续 3 次的中位数。"
     return (f'<div style="margin-top:24px;padding:12px 14px;background:{C_HEAD};border-radius:6px;'
             f'font-size:12px;line-height:22px;color:{C_MUTED};">' + "<br>".join(lines) + "</div>")
 
