@@ -1,4 +1,5 @@
-# sitespeed.io 定时测速（GitHub Actions）
+# sitespeed.io 测速（GitHub Actions）
+# 触发: 只手动触发，不定时。本机用 python sitespeed_gh.py run，或在 Actions 页面点 Run workflow
 # 前提: 本目录(sitespeed-monitor)就是 Git 仓库根目录，本文件位于 .github/workflows/ 下
 # 运行机: GitHub 托管的 ubuntu-24.04(位于美国)，自带 Docker 和 Python，测速由 sitespeed_gh.py measure 执行
 # 结果: 每次运行的 First View / Repeat View 报告作为 Artifact 保存 30 天；
@@ -7,9 +8,7 @@
 name: sitespeed
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'        # 每 6 小时一次(UTC 时间)；私有仓库免费时长有限，别设太密
-  workflow_dispatch:              # 支持在 Actions 页面手动触发
+  workflow_dispatch:              # 手动触发：sitespeed_gh.py run / trigger，或 Actions 页面
     inputs:
       view:
         description: 'All=First View 和 Repeat View 都测'

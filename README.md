@@ -1,6 +1,6 @@
-# sitespeed.io 定时测速
+# sitespeed.io 测速
 
-在 GitHub Actions 上定时用 sitespeed.io 测页面的 **First View** 和 **Repeat View** Speed Index，本机用 `sitespeed_gh.py` 触发运行、下载报告、汇总趋势。
+本机用 `sitespeed_gh.py` 触发 GitHub Actions，在 GitHub 运行机上用 sitespeed.io 测页面的 **First View** 和 **Repeat View** Speed Index，跑完自动下载报告、汇总趋势。GitHub 上不定时跑，只在本机触发时运行。
 
 ## 文件
 | 文件 | 作用 |
@@ -8,7 +8,7 @@
 | `urls.txt` | 要测的页面，一行一个 |
 | `settings.json` | 全部配置：`sitespeed` 部分是测试参数（次数、浏览器、视口、网速模拟、保存 JSON 数据）；`budget.firstView` / `budget.repeatView` 是两种视图的性能预算，超标时本次运行标红 |
 | `repeat-view.mjs` | Repeat View 脚本：每个 URL 先预热一次，切到空白页，再测第二次加载 |
-| `.github/workflows/sitespeed.yml` | GitHub Actions 配置：定时 / 手动触发、Speed Index 汇总、上传报告 |
+| `.github/workflows/sitespeed.yml` | GitHub Actions 配置：手动触发、Speed Index 汇总、上传报告 |
 | `sitespeed_gh.py` | 全部逻辑：执行测速（GitHub Actions 调用）；本机触发运行、等待完成、下载报告、汇总到 `history.csv` |
 
 ## First View 与 Repeat View
@@ -16,13 +16,13 @@
 - **Repeat View**：同一个浏览器先完整打开一次页面（不计入结果），切到空白页，再打开一次并测量，相当于用户再次访问；每个 URL 之间会清空缓存，互不影响（同 WebPageTest 口径）
 
 ## GitHub Actions
-- 默认每 6 小时跑一次（cron 按 UTC 时间），也可以在仓库 Actions 页面选 sitespeed → Run workflow 手动触发，可选 View 和 URL 文件
+- 只手动触发：本机 `python sitespeed_gh.py run`，或在仓库 Actions 页面选 sitespeed → Run workflow，可选 View 和 URL 文件
 - 每次运行的 Summary 里有 First View / Repeat View 的 Speed Index 汇总表；完整报告在 Artifact `sitespeed-gh-<运行号>` 里，保留 30 天
 - 预算不达标或执行失败时，本次运行标红，GitHub 会按通知设置发邮件
 
 注意：
 - 运行机在美国，只能测公网可访问的站点
-- 私有仓库每月免费时长约 2000 分钟；每次运行大约 5–15 分钟（含拉镜像），按页面数量估算后再调整 cron 频率
+- 私有仓库每月免费时长约 2000 分钟；每次运行大约 5–15 分钟（含拉镜像）
 - 运行机是共享虚拟机，Speed Index 会有一定波动，看趋势时以多次结果为准
 
 ## 本机工具：sitespeed_gh.py
@@ -52,4 +52,3 @@
 - **预算阈值**：按实际结果改 `settings.json` 里的 `budget.firstView`、`budget.repeatView`
 - **模拟网速**：改 `settings.json` 里 `sitespeed.browsertime.connectivity.profile`：`native`（不限速）、`cable`、`4g`、`3g`、`3gfast` 等
 - 每次测速时，`measure` 会把 `settings.json` 拆成 sitespeed.io 需要的配置和预算文件，放在报告的 `settings\` 目录下，同时也记录了这次用的参数
-- **运行频率**：改 `.github/workflows/sitespeed.yml` 里的 `cron`
