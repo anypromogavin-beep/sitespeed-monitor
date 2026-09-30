@@ -150,6 +150,12 @@ def local_time(iso):
 
 # ---------- 下载与汇总 ----------
 
+def long_path(p):
+    """Windows 默认路径上限 260 字符，报告里长 URL 的页面目录会超过；加 \\\\?\\ 前缀改用长路径。"""
+    p = Path(p).resolve()
+    return Path("\\\\?\\" + str(p)) if os.name == "nt" and not str(p).startswith("\\\\?\\") else p
+
+
 def download_artifact(gh, artifact):
     dest = DOWNLOADS / artifact["name"]
     if dest.exists():
@@ -161,12 +167,12 @@ def download_artifact(gh, artifact):
     print(f"下载 {artifact['name']} ({artifact['size_in_bytes'] / 1048576:.1f} MB)")
     gh.download(artifact["archive_download_url"], zip_path)
     # 先解压到临时目录再改名，避免中途失败留下不完整的目录被当成"已下载"
-    shutil.rmtree(part, ignore_errors=True)
+    shutil.rmtree(long_path(part), ignore_errors=True)
     with zipfile.ZipFile(zip_path) as z:
-        z.extractall(part)
+        z.extractall(long_path(part))
     zip_path.unlink()
     (part / "artifact.json").write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
-    part.rename(dest)
+    long_path(part).rename(long_path(dest))
 
 
 def summarize():
@@ -178,7 +184,7 @@ def summarize():
         meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
         run = d.name[len("sitespeed-"):]
         for view in VIEWS:
-            for f in sorted(d.rglob("browsertime.pageSummary.json")):
+            for f in sorted(long_path(d).rglob("browsertime.pageSummary.json")):
                 if view not in f.parts:
                     continue
                 data = json.loads(f.read_text(encoding="utf-8"))
@@ -309,7 +315,7 @@ def cmd_measure(args):
     cutoff = time.time() - args.keep_days * 86400
     for d in RESULTS.iterdir():
         if d.is_dir() and d.stat().st_mtime < cutoff:
-            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(long_path(d), ignore_errors=True)
     for f in LOGS.iterdir():
         if f.is_file() and f.stat().st_mtime < cutoff:
             f.unlink(missing_ok=True)

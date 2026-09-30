@@ -15,7 +15,8 @@
   python perf_report.py --to a@x.com      测试发送：只发给指定收件人（忽略 cc/bcc）
 
 URL 只在 pagespeed/config.json 的 urls 里维护；sitespeed 只测其中站点为 US 的页面。
-退出码: 0=两边都成功并已发送(或已生成预览); 1=有一边失败(邮件仍会发送)或两边都失败(不发送)
+退出码: 0=两边都拿到数据并已发送(或已生成预览)，sitespeed 预算不达标不算失败;
+        1=有一边失败(邮件仍会发送)或两边都失败(不发送)
 """
 import argparse
 import html
@@ -49,7 +50,7 @@ TITLE = "PageSpeed & WebPageTest 性能周报"
 # ---------- 执行两边检测 ----------
 
 def run_checks(cfg):
-    """同时启动两边检测，返回 (psi_ok, sitespeed_ok, sitespeed_log)。
+    """同时启动两边检测，返回 (psi_ok, sitespeed_ran, sitespeed_log)。
     PageSpeed 输出直接显示在控制台（有进度）；sitespeed 输出写日志文件，避免两边进度交错。"""
     us_urls = [u for u in cfg["urls"] if site_of(u, cfg["site_by_domain"]) == SITESPEED_SITE]
     LOGS.mkdir(exist_ok=True)
@@ -69,14 +70,13 @@ def run_checks(cfg):
     print("[PageSpeed] 开始检测\n")
     psi_rc = subprocess.run([sys.executable, "-u", "psi_monitor.py"], cwd=PSI_DIR, env=env).returncode
 
-    ss_rc = None
     if ss_proc:
         if ss_proc.poll() is None:
             print("\n[WebPageTest] PageSpeed 已完成，等待 GitHub 测速结束...")
-        ss_rc = ss_proc.wait()
+        ss_proc.wait()  # 成败由 last_run.json 判断，退出码非 0 可能只是预算不达标
         tail = ss_log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:]
         print("[WebPageTest] 结束，日志末尾:\n  " + "\n  ".join(tail))
-    return psi_rc == 0, ss_rc == 0, ss_log
+    return psi_rc == 0, ss_proc is not None, ss_log
 
 
 # ---------- WebPageTest 部分 ----------
@@ -163,9 +163,13 @@ def sitespeed_legend(last_run):
             f'font-size:12px;line-height:22px;color:{C_MUTED};">' + "<br>".join(lines) + "</div>")
 
 
-def sitespeed_section(periods_n, last_run):
+def sitespeed_section(periods_n, last_run, budget_failed=False):
     periods = sitespeed_periods(periods_n)
     parts = [part_title("WebPageTest", "sitespeed.io · First View / Repeat View")]
+    if budget_failed:
+        parts.append(f'<div style="margin-top:12px;padding:8px 12px;background:{AVG[1]};color:{AVG[0]};'
+                     f'border-radius:6px;font-size:12px;">本次有指标未达到 sitespeed.io 性能预算（sitespeed/settings.json），'
+                     f'数据完整，未达标明细见 GitHub 报告的 Budget 页。</div>')
     if not periods:
         parts.append(f'<div style="margin-top:12px;color:{C_MUTED};">暂无 WebPageTest 数据</div>')
         return "".join(parts)
@@ -199,18 +203,22 @@ def main():
     start = time.time()
     notices = []
     psi_ok = ss_ok = True
+    budget_failed = False
     if not args.no_run:
-        psi_ok, ss_ok, ss_log = run_checks(cfg)
+        psi_ok, ss_ran, ss_log = run_checks(cfg)
+    last_run = json.loads(ss.LAST_RUN.read_text(encoding="utf-8")) if ss.LAST_RUN.exists() else None
+    if not args.no_run:
+        # sitespeed 退出码非 0 可能只是预算不达标；以是否拿到本次报告判断成败（没有 US 页面而跳过不算失败）
+        ss_ok = not ss_ran or bool(last_run and last_run.get("artifacts"))
+        budget_failed = ss_ok and last_run["conclusion"] != "success"
         if not psi_ok:
             notices.append("PageSpeed 本次检测失败，下方 PageSpeed 部分可能是上一期的数据，请查看控制台输出。")
         if not ss_ok:
-            notices.append(f"WebPageTest 本次测速失败或预算不达标，详情见日志 {ss_log.name}"
-                           + ("及下方 GitHub 运行链接。" if ss.LAST_RUN.exists() else "。"))
+            notices.append(f"WebPageTest 本次测速失败，下方 WebPageTest 部分是上一期的数据，详情见日志 {ss_log.name}"
+                           + (f"，GitHub 运行：{last_run['html_url']}" if last_run else "") + "。")
         if not psi_ok and not ss_ok:
             print("\n两边检测都失败，不发送邮件")
             return 1
-
-    last_run = json.loads(ss.LAST_RUN.read_text(encoding="utf-8")) if ss.LAST_RUN.exists() else None
     data = psi_report.load_results(cfg["output_csv"])
     if not data:
         print(f"{cfg['output_csv']} 没有 PageSpeed 数据，无法生成邮件")
@@ -219,7 +227,7 @@ def main():
     periods = cfg["report_periods"]
     body, days = psi_report.build_html(
         data, periods, title=TITLE, heading="PageSpeed Insights", notice=notice_box(notices),
-        extra=sitespeed_section(periods, last_run))
+        extra=sitespeed_section(periods, last_run, budget_failed))
     day = days[-1]
     subject = cfg["mail"]["subject"].format(week=psi_report.iso_week(day), date=f"{day[5:7]}/{day[8:10]}/{day[:4]}")
 
