@@ -15,11 +15,15 @@
   python sitespeed_gh.py summary                    # 不联网，只重新汇总 downloads/ 下已有的报告
   python sitespeed_gh.py runs                       # 查看最近的运行记录
 
+history.csv 是累积记录（downloads/ 里的原始报告被删也不丢趋势）；downloads/ 只保留近 60 天（--keep-report-days）。
+
 退出码: 0=成功; 非0=出错，或 measure 时预算不达标/执行失败、run 时 GitHub 上测速执行失败（预算不达标不算）
 """
 
 import argparse
 import csv
+import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -56,11 +60,19 @@ WORKFLOW = "sitespeed.yml"
 ARTIFACT_PREFIX = "sitespeed-gh-"
 VIEWS = ("first-view", "repeat-view")
 REDIRECT_CODES = (301, 302, 303, 307, 308)
+RETRYABLE_HTTP = (429, 500, 502, 503, 504)
+RETRY_WAITS = (5, 15, 45)          # 网络抖动/GitHub 5xx 时的重试间隔（秒），共重试 3 次
+KEEP_REPORT_DAYS = 60              # downloads/ 里完整报告的保留天数；趋势数据存在 history.csv，不受影响
 CSV_FIELDS = ["Run", "Time", "View", "Url", "SpeedIndex", "FirstVisualChange", "LastVisualChange"]
+NUM_FIELDS = ("SpeedIndex", "FirstVisualChange", "LastVisualChange")
 
 
 class ToolError(Exception):
     pass
+
+
+class RetryableError(ToolError):
+    """网络抖动、GitHub 5xx/429、下载不完整等可以重试的错误。"""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -111,7 +123,7 @@ class GitHub:
         try:
             with self._opener.open(req, timeout=60) as resp:
                 return resp.status, resp.headers, resp.read()
-        except urllib.error.HTTPError as e:
+        except urllib.error.HTTPError as e:  # 必须在 URLError/OSError 之前：HTTPError 是它们的子类
             if e.code in REDIRECT_CODES:
                 return e.code, e.headers, b""
             hint = {
@@ -119,26 +131,74 @@ class GitHub:
                 403: "Token 权限不足（触发运行需要 Actions: Read and write）",
                 404: "找不到仓库或工作流：检查仓库名，以及 Token 是否授权了该仓库",
             }.get(e.code, "")
-            detail = e.read().decode("utf-8", "replace")[:300]
-            raise ToolError(f"GitHub API {method} {url} 返回 {e.code} {hint}\n{detail}") from None
-        except urllib.error.URLError as e:
-            raise ToolError(f"连接 GitHub 失败: {e.reason}") from None
+            try:  # 5xx 的响应体读到一半连接断开很常见，读不到就不要了，仍按状态码判断能否重试
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except (OSError, http.client.HTTPException):
+                detail = ""
+            err = RetryableError if e.code in RETRYABLE_HTTP else ToolError
+            raise err(f"GitHub API {method} {url} 返回 {e.code} {hint}\n{detail}") from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            # 连接失败、连接被重置(RemoteDisconnected)、超时等：urllib 在读响应阶段不会包装成 URLError
+            raise RetryableError(f"连接 GitHub 失败: {type(e).__name__}: {getattr(e, 'reason', e)}") from None
+
+    def _retry(self, fn, what):
+        """只用于幂等的 GET：可重试错误按 RETRY_WAITS 间隔重试，最后仍失败转成普通 ToolError。"""
+        for wait in (*RETRY_WAITS, None):
+            try:
+                return fn()
+            except RetryableError as e:
+                if wait is None:
+                    raise ToolError(f"{what}失败（已重试 {len(RETRY_WAITS)} 次）: {e}") from None
+                print(f"{what}出错，{wait} 秒后重试: {e}", flush=True)
+                time.sleep(wait)
 
     def get(self, path):
-        _, _, raw = self._request("GET", path)
-        return json.loads(raw) if raw else {}
+        def attempt():
+            _, _, raw = self._request("GET", path)
+            try:
+                return json.loads(raw) if raw else {}
+            except json.JSONDecodeError as e:  # 响应被截断
+                raise RetryableError(f"GitHub 返回的 JSON 不完整: {e}") from None
+        return self._retry(attempt, f"请求 {path}")
 
     def post(self, path, body):
-        self._request("POST", path, body)
+        self._request("POST", path, body)  # 不重试：dispatch 重试可能重复触发
 
-    def download(self, path, dest):
-        status, headers, raw = self._request("GET", path)
-        if status in REDIRECT_CODES:
-            # 跳转后的存储地址自带签名，不能再带 Authorization 头
-            with urllib.request.urlopen(headers["Location"], timeout=600) as resp, open(dest, "wb") as f:
-                shutil.copyfileobj(resp, f)
-        else:
-            Path(dest).write_bytes(raw)
+    def download(self, path, dest, size=None, digest=None):
+        """下载到 dest；给了 size / digest（"sha256:..."）就校验，不一致视为下载不完整并重试。"""
+        def attempt():
+            status, headers, raw = self._request("GET", path)  # 每次重试都重新拿跳转地址（签名地址有时效）
+            h, n = hashlib.sha256(), 0
+            with open(dest, "wb") as f:
+                if status in REDIRECT_CODES:
+                    # 跳转后的存储地址自带签名，不能再带 Authorization 头。
+                    # 只有网络读取出错才重试；本地写盘出错（如磁盘满）直接抛出，重试也没用
+                    net_errors = (urllib.error.URLError, OSError, http.client.HTTPException)
+                    try:
+                        resp = urllib.request.urlopen(headers["Location"], timeout=600)
+                    except net_errors as e:
+                        raise RetryableError(f"下载连接失败: {type(e).__name__}: {getattr(e, 'reason', e)}") from None
+                    with resp:
+                        while True:
+                            try:
+                                chunk = resp.read(1 << 20)
+                            except net_errors as e:
+                                raise RetryableError(f"下载中断: {type(e).__name__}: {getattr(e, 'reason', e)}") from None
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            h.update(chunk)
+                            n += len(chunk)
+                else:
+                    f.write(raw)
+                    h.update(raw)
+                    n = len(raw)
+            # 连接提前断开时 urllib 不一定报错，只会写出截断的文件，所以按大小和摘要校验
+            if size is not None and n != size:
+                raise RetryableError(f"下载不完整: 收到 {n} 字节，应为 {size} 字节")
+            if digest and digest.startswith("sha256:") and h.hexdigest() != digest.split(":", 1)[1]:
+                raise RetryableError("下载内容 sha256 校验不一致")
+        self._retry(attempt, f"下载 {Path(dest).name} ")
 
 
 def local_time(iso):
@@ -165,21 +225,58 @@ def download_artifact(gh, artifact):
     zip_path = DOWNLOADS / f"{artifact['name']}.zip"
     part = DOWNLOADS / f"{artifact['name']}.part"
     print(f"下载 {artifact['name']} ({artifact['size_in_bytes'] / 1048576:.1f} MB)")
-    gh.download(artifact["archive_download_url"], zip_path)
+    gh.download(artifact["archive_download_url"], zip_path,
+                size=artifact.get("size_in_bytes"), digest=artifact.get("digest"))
     # 先解压到临时目录再改名，避免中途失败留下不完整的目录被当成"已下载"
     shutil.rmtree(long_path(part), ignore_errors=True)
-    with zipfile.ZipFile(zip_path) as z:
-        z.extractall(long_path(part))
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(long_path(part))
+    except zipfile.BadZipFile as e:
+        zip_path.unlink(missing_ok=True)
+        shutil.rmtree(long_path(part), ignore_errors=True)
+        raise ToolError(f"{artifact['name']} 解压失败（压缩包损坏）: {e}") from None
     zip_path.unlink()
     (part / "artifact.json").write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
     long_path(part).rename(long_path(dest))
 
 
+def report_dirs():
+    """downloads/ 下已完整下载的报告目录（不含下载中的 .part）"""
+    if not DOWNLOADS.exists():
+        return []
+    return sorted(d for d in DOWNLOADS.glob(f"{ARTIFACT_PREFIX}*") if d.is_dir() and not d.name.endswith(".part"))
+
+
+def to_num(v):
+    """CSV 读回来的是字符串，转回数字；空值保持 ""（与从报告解析出的行一致）"""
+    if v in (None, ""):
+        return ""
+    try:
+        f = float(v)
+    except ValueError:
+        return ""
+    return int(f) if f.is_integer() else f
+
+
+def read_history():
+    if not HISTORY.exists():
+        return []
+    with open(HISTORY, encoding="utf-8-sig", newline="") as f:
+        rows = [{k: r.get(k) or "" for k in CSV_FIELDS} for r in csv.DictReader(f)]
+    for r in rows:
+        for k in NUM_FIELDS:
+            r[k] = to_num(r[k])
+    return [r for r in rows if r["Run"]]
+
+
 def summarize():
-    rows = []
-    dirs = sorted(d for d in DOWNLOADS.glob(f"{ARTIFACT_PREFIX}*") if d.is_dir() and not d.name.endswith(".part")) \
-        if DOWNLOADS.exists() else []
-    for d in dirs:
+    """合并 history.csv 已有记录和 downloads/ 里的报告：本地还有报告的运行以报告为准重新解析，
+    报告已删除（超过保留期或手动删）的运行保留 history.csv 里的旧行，所以删报告不会丢趋势。"""
+    history = read_history()
+    old_time = {r["Run"]: r["Time"] for r in history if r["Time"]}
+    parsed = []
+    for d in report_dirs():
         meta_file = d / "artifact.json"
         meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
         run = d.name[len("sitespeed-"):]
@@ -189,9 +286,9 @@ def summarize():
                     continue
                 data = json.loads(f.read_text(encoding="utf-8"))
                 vm = data.get("statistics", {}).get("visualMetrics", {})
-                rows.append({
+                parsed.append({
                     "Run": run,
-                    "Time": local_time(meta.get("created_at")),
+                    "Time": local_time(meta.get("created_at")) or old_time.get(run, ""),
                     "View": view,
                     "Url": data.get("info", {}).get("url", ""),
                     "SpeedIndex": vm.get("SpeedIndex", {}).get("median", ""),
@@ -199,20 +296,84 @@ def summarize():
                     "LastVisualChange": vm.get("LastVisualChange", {}).get("median", ""),
                 })
 
+    # 按 (运行, 视图) 合并：报告里解析到的以报告为准；没解析到的（报告已删、只删了一部分、某视图缺失）保留旧行
+    got = {(r["Run"], r["View"]) for r in parsed}
+    kept = [r for r in history if (r["Run"], r["View"]) not in got]
+    rows = kept + parsed
     if not rows:
         print("没有可汇总的数据（报告里没有 browsertime.pageSummary.json，早于开启 analysisstorer 的运行会是这样）")
         return rows
 
     rows.sort(key=lambda r: (r["Time"], r["Run"], r["View"], r["Url"]))
+    # 先写临时文件再整体替换：history.csv 是趋势的唯一来源，不能留下写了一半的文件
     # utf-8-sig：Excel 直接打开不乱码
-    with open(HISTORY, "w", newline="", encoding="utf-8-sig") as f:
+    tmp = HISTORY.with_name(HISTORY.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         w.writeheader()
         w.writerows(rows)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.replace(tmp, HISTORY)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise ToolError(f"{HISTORY.name} 被占用（可能在 Excel 中打开），未更新；请关闭后重试") from None
 
     print_table(rows)
     print(f"已汇总 {len(rows)} 行到 {HISTORY}")
     return rows
+
+
+def prune_downloads(days):
+    """删除超过保留天数的完整报告（按报告创建时间），以及中断遗留的 .part 目录和 .zip。
+    必须在 summarize() 成功写入 history.csv 之后调用，这样删掉的运行在 history.csv 里还有记录。"""
+    if not DOWNLOADS.exists() or days <= 0:
+        return
+    cutoff = time.time() - days * 86400
+    removed, failed = 0, []
+    for d in report_dirs():
+        meta_file = d / "artifact.json"
+        try:
+            created = datetime.fromisoformat(
+                json.loads(meta_file.read_text(encoding="utf-8"))["created_at"].replace("Z", "+00:00")).timestamp()
+        except (OSError, KeyError, ValueError):
+            created = d.stat().st_mtime
+        if created < cutoff:
+            # 先删报告内容，最后才删 artifact.json：中途有文件被占用删不掉时，artifact.json 还在，
+            # 下次仍按创建时间判断为过期继续删，而不是按刚被改动的目录时间被当成新报告
+            errors = []
+            for child in long_path(d).iterdir():
+                if child.name == "artifact.json":
+                    continue
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                except OSError as e:
+                    errors.append(e)
+            if not errors:
+                try:
+                    shutil.rmtree(long_path(d))
+                except OSError as e:
+                    errors.append(e)
+            if errors:
+                failed.append(f"{d.name}（{type(errors[0]).__name__}: {errors[0]}）")
+            else:
+                removed += 1
+    stale = time.time() - 86400  # 下载中断遗留的临时文件，超过一天就清掉
+    for p in list(DOWNLOADS.glob("*.part")) + list(DOWNLOADS.glob("*.zip")):
+        if p.stat().st_mtime >= stale:
+            continue
+        if p.is_dir():
+            shutil.rmtree(long_path(p), ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    if removed:
+        print(f"已清理 {removed} 个超过 {days} 天的报告目录（趋势数据保留在 {HISTORY.name}）")
+    for f in failed:
+        print(f"警告: 报告目录 {f} 有文件被占用，未能删干净，下次运行会再试")
 
 
 def print_table(rows):
@@ -352,10 +513,13 @@ def cmd_trigger(gh, args):
     if not run:
         raise ToolError("触发后 150 秒内没找到新的运行记录，请到 GitHub Actions 页面确认")
     print(f"运行 #{run['run_number']}: {run['html_url']}")
+    # 先记一版（还没有报告），这样后面等待/下载中途出错时，邮件里的失败提示也能带上 GitHub 链接
+    write_last_run(run, [])
 
     deadline = time.monotonic() + args.timeout * 60
     while run["status"] != "completed":
         if time.monotonic() > deadline:
+            write_last_run(run, [], conclusion="timeout")
             raise ToolError(f"等待超过 {args.timeout} 分钟仍未完成，运行仍在继续: {run['html_url']}")
         time.sleep(20)
         run = gh.get(f"/actions/runs/{run['id']}")
@@ -377,19 +541,48 @@ def cmd_trigger(gh, args):
         for a in artifacts:
             download_artifact(gh, a)
             downloaded.append(a["name"])
-        summarize()
+    # 记录本次运行，供 perf_report.py 生成邮件时读取（在汇总之前写，汇总出错也不影响判断本次成败）
+    write_last_run(run, downloaded)
 
-    # 记录本次运行，供 perf_report.py 生成邮件时读取
+    if args.fetch:
+        try:
+            backfill(gh, exclude=set(downloaded), keep_days=args.keep_report_days)
+        except (ToolError, OSError, zipfile.BadZipFile, http.client.HTTPException, ValueError) as e:
+            print(f"补下载之前漏掉的报告失败（不影响本次结果，下次运行会再试）: {type(e).__name__}: {e}")
+        summarize()
+        prune_downloads(args.keep_report_days)
+
+    return 0 if ok else 1
+
+
+def write_last_run(run, artifacts, conclusion=None):
     LAST_RUN.write_text(json.dumps({
         "run_id": run["id"],
         "run_number": run["run_number"],
         "html_url": run["html_url"],
-        "conclusion": run["conclusion"],
+        "conclusion": conclusion or run.get("conclusion"),
         "finished_at": run.get("updated_at"),
-        "artifacts": downloaded,
+        "artifacts": artifacts,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    return 0 if ok else 1
+
+def backfill(gh, exclude, keep_days=0, limit=5):
+    """补下载之前因网络等原因漏掉的报告：GitHub 上还没过期、本地没有、history.csv 里也没有的最近几期。
+    超过本地保留天数的不补（下完马上就会被 prune 删掉）。"""
+    have = {r["Run"] for r in read_history()} | {d.name[len("sitespeed-"):] for d in report_dirs()}
+    cutoff = time.time() - keep_days * 86400 if keep_days > 0 else 0
+
+    def too_old(a):
+        return datetime.fromisoformat(a["created_at"].replace("Z", "+00:00")).timestamp() < cutoff
+
+    artifacts = gh.get("/actions/artifacts?per_page=100").get("artifacts", [])
+    missing = [a for a in artifacts
+               if a["name"].startswith(ARTIFACT_PREFIX) and not a.get("expired")
+               and a["name"] not in exclude and a["name"][len("sitespeed-"):] not in have and not too_old(a)]
+    missing.sort(key=lambda a: a["created_at"], reverse=True)
+    for a in missing[:limit]:
+        print(f"补下载之前漏掉的报告: {a['name']}")
+        download_artifact(gh, a)
 
 
 def cmd_fetch(gh, args):
@@ -399,6 +592,7 @@ def cmd_fetch(gh, args):
     for a in artifacts[:args.count]:
         download_artifact(gh, a)
     summarize()
+    prune_downloads(args.keep_report_days)
     return 0
 
 
@@ -426,6 +620,11 @@ def main():
         p.add_argument("--urls", nargs="+", help="直接指定要测的 URL（不用推送），指定后忽略 --url-file")
         p.add_argument("--ref", default="main", help="分支，默认 main")
         p.add_argument("--timeout", type=int, default=60, help="等待完成的最长分钟数，默认 60")
+        add_keep_arg(p)
+
+    def add_keep_arg(p):
+        p.add_argument("--keep-report-days", type=int, default=KEEP_REPORT_DAYS,
+                       help=f"downloads/ 完整报告保留天数，默认 {KEEP_REPORT_DAYS}（0=不清理；趋势数据在 history.csv，不受影响）")
 
     p = sub.add_parser("measure", help="用 Docker 执行一轮测速（GitHub Actions 调用它，本机装了 Docker 也能跑）")
     p.add_argument("--view", choices=["All", "First", "Repeat"], default="All", help="默认 All（两种都测）")
@@ -449,6 +648,7 @@ def main():
 
     p = sub.add_parser("fetch", help="下载最近的报告并汇总")
     p.add_argument("--count", type=int, default=10, help="下载最近几次，默认 10")
+    add_keep_arg(p)
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("summary", help="不联网，只重新汇总已下载的报告")
@@ -466,6 +666,10 @@ def main():
         return args.func(gh, args)
     except ToolError as e:
         print(f"错误: {e}", file=sys.stderr)
+        return 1
+    except (OSError, zipfile.BadZipFile, http.client.HTTPException) as e:
+        # 兜底：磁盘满、文件被占用、未预料的网络异常等，给一行可读的错误而不是 traceback
+        print(f"错误: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("已中断（已触发的 GitHub 运行不受影响）", file=sys.stderr)

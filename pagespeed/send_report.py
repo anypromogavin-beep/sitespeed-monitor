@@ -59,9 +59,16 @@ def num(row, col):
         return None
 
 
+def shown(value, metric):
+    """与 show() 显示的精度一致（Performance 取整、Speed Index 一位小数）。
+    着色和对比都按显示值算，避免出现“显示 1.3s 却不是 ≤1.3s 的颜色”这类矛盾。"""
+    return round(value) if metric == "perf" else round(value, 1)
+
+
 def rating(value, metric, device):
     if value is None:
         return None
+    value = shown(value, metric)
     if metric == "perf":
         return GOOD if value >= 90 else AVG if value >= 50 else POOR
     good, avg = SI_LIMITS[device]
@@ -85,11 +92,23 @@ def badge(value, metric, device, bold=True):
             f'background:{bg};color:{fg};font-weight:{weight};">{show(value, metric)}</span>')
 
 
+def badge_td(value, metric, device, bold=True, extra=""):
+    """趋势表用的数值单元格：颜色直接放在 td 上（不用 span 徽章）。
+    桌面版 Outlook 不支持 span 的 inline-block/圆角/固定宽度，但支持 td 背景色；HTML 体积也小一半左右。"""
+    base = "padding:6px 4px;border-left:1px solid #fff;"
+    r = rating(value, metric, device)
+    if not r:
+        return td("-", f"{base}color:{C_MUTED};{extra}")
+    fg, bg = r
+    weight = "700" if bold else "400"
+    return td(show(value, metric), f"{base}background:{bg};color:{fg};font-weight:{weight};{extra}")
+
+
 def delta(cur, prev, metric):
-    """与上期对比：Performance 升为好，Speed Index 降为好。"""
+    """与上期对比：Performance 升为好，Speed Index 降为好。按显示值相减，两格显示相同就是“持平”。"""
     if cur is None or prev is None:
         return ""
-    diff = cur - prev
+    diff = shown(cur, metric) - shown(prev, metric)
     if metric == "perf":
         diff = round(diff)
         if diff == 0:
@@ -183,7 +202,7 @@ def trend_table(data, days):
                 for j, p in enumerate(PAGES):
                     left = f"border-left:2px solid {C_HEAD};" if j == 0 else ""
                     v = num(data[day].get((site, p, dev)), col)
-                    out.append(td(badge(v, metric, dev, bold=latest), f"padding:6px 4px;{left}"))
+                    out.append(badge_td(v, metric, dev, bold=latest, extra=left))
             out.append("</tr>")
     out.append("</table>")
     return "".join(out)

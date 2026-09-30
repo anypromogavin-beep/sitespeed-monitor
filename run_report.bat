@@ -23,7 +23,7 @@ echo ============================================================
 echo.
 python perf_report.py%ARGS%
 set "CODE=%errorlevel%"
-if "%CODE%"=="0" (set "RESULT=SUCCESS") else (set "RESULT=FAILED - see output above")
+if "%CODE%"=="0" (set "RESULT=SUCCESS") else (set "RESULT=FAILED - see output above or logs\perf-*.log")
 
 echo.
 echo ============================================================
